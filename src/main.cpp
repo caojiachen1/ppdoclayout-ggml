@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,7 @@ int main(int argc, char ** argv) {
     std::string  backend_name = "cpu";
     int ori_h = PPDL_IMG_SIZE, ori_w = PPDL_IMG_SIZE;
     int bench = 0;
+    float thr = 0.0f;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -59,6 +61,7 @@ int main(int argc, char ** argv) {
         else if (a == "--ori-w")     ori_w       = atoi(next());
         else if (a == "--backend")   backend_name = next();
         else if (a == "--bench")     bench       = atoi(next());
+        else if (a == "--thr")       thr         = (float) atof(next());
     else if (a == "--dump-dir")  dump_dir    = next();
     else if (a == "--dump-raw") dump_raw_pfx = next();
     else if (a == "--batch")     batch_path  = next();
@@ -82,11 +85,13 @@ int main(int argc, char ** argv) {
             std::vector<float> img((size_t) 3 * PPDL_IMG_SIZE * PPDL_IMG_SIZE);
             if (!read_file(in, img.data(), img.size() * 4)) { fprintf(stderr, "read fail %s\n", in); fails++; continue; }
             MKDIR(od);
+            std::filesystem::create_directories(od);
             ppdl_result res;
-            if (ppdl_infer(ctx, img.data(), bh, bw, &res) != 0) { fprintf(stderr, "infer fail %s\n", in); fails++; continue; }
+            if (ppdl_infer_ex(ctx, img.data(), bh, bw, thr, &res) != 0) { fprintf(stderr, "infer fail %s\n", in); fails++; continue; }
             const std::string odd = od;
-            write_file(odd + "/out0.bin", res.dets, (size_t) res.num_dets * PPDL_DET_FIELDS * 4);
-            write_file(odd + "/out2.bin", res.masks, (size_t) res.num_dets * PPDL_MASK_HW * PPDL_MASK_HW * 4);
+            write_file(odd + "/out0.bin", res.dets, (size_t) res.num_dets * res.det_fields * 4);
+            if (res.masks)
+                write_file(odd + "/out2.bin", res.masks, (size_t) res.num_dets * PPDL_MASK_HW * PPDL_MASK_HW * 4);
             idx++;
         }
         fclose(mf);
@@ -102,19 +107,23 @@ int main(int argc, char ** argv) {
     }
 
     ppdl_result res;
-    if (ppdl_infer(ctx, img.data(), ori_h, ori_w, &res) != 0) return 1;
+    if (ppdl_infer_ex(ctx, img.data(), ori_h, ori_w, thr, &res) != 0) return 1;
     fprintf(stderr, "inference: %.1f ms\n", res.infer_ms);
 
     if (bench > 0) {
-        std::vector<double> ts;
+        std::vector<double> ts, gs;
         for (int i = 0; i < bench; i++) {
-            if (ppdl_infer(ctx, img.data(), ori_h, ori_w, &res) != 0) return 1;
+            if (ppdl_infer_ex(ctx, img.data(), ori_h, ori_w, thr, &res) != 0) return 1;
             ts.push_back(res.infer_ms);
+            gs.push_back(res.graph_ms);
         }
-        double mean = 0; for (double t : ts) mean += t; mean /= ts.size();
+        double mean = 0, gmean = 0;
+        for (double t : ts) mean += t; mean /= ts.size();
+        for (double t : gs) gmean += t; gmean /= gs.size();
         double var = 0; for (double t : ts) var += (t - mean) * (t - mean);
         var /= ts.size();
-        printf("bench_ms mean=%.2f std=%.2f n=%d\n", mean, std::sqrt(var), bench);
+        printf("bench_ms mean=%.2f std=%.2f graph_mean=%.2f n=%d\n",
+               mean, std::sqrt(var), gmean, bench);
     }
 
     if (dump_dir) ppdl_dump(ctx, dump_dir);
@@ -122,12 +131,18 @@ int main(int argc, char ** argv) {
 
     const int32_t out1 = res.num_dets;
     MKDIR(out_dir);
+    std::filesystem::create_directories(out_dir);
     const std::string od = out_dir;
-    write_file(od + "/out0.bin", res.dets, (size_t) res.num_dets * PPDL_DET_FIELDS * 4);
+    write_file(od + "/out0.bin", res.dets, (size_t) res.num_dets * res.det_fields * 4);
     write_file(od + "/out1.bin", &out1, 4);
-    write_file(od + "/out2.bin", res.masks,
-               (size_t) res.num_dets * PPDL_MASK_HW * PPDL_MASK_HW * 4);
-    fprintf(stderr, "wrote %s/out0.bin out1.bin out2.bin\n", out_dir);
+    if (res.masks) {
+        write_file(od + "/out2.bin", res.masks,
+                   (size_t) res.num_dets * PPDL_MASK_HW * PPDL_MASK_HW * 4);
+    }
+    if (res.warp) write_file(od + "/warp.bin", res.warp, 5 * 4);
+    fprintf(stderr, "wrote %s/out0.bin out1.bin%s%s (v%d, %d fields)\n", out_dir,
+            res.masks ? " out2.bin" : "", res.warp ? " warp.bin" : "",
+            res.version, res.det_fields);
 
     ppdl_free(ctx);
     return 0;

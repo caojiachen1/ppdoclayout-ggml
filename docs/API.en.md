@@ -78,6 +78,8 @@ Every inference returns exactly **300 detection rows**, sorted by score descendi
 ppdl_ctx * ppdl_init   (const char * model_path, int backend);          // backend: PPDL_BACKEND_CPU / PPDL_BACKEND_CUDA
 ppdl_ctx * ppdl_init_ex(const char * model_path, int backend, int enable_dumps);
 int        ppdl_infer  (ppdl_ctx *, const float * image_chw, int ori_h, int ori_w, ppdl_result *);
+int        ppdl_infer_ex(ppdl_ctx *, const float * image_chw, int ori_h, int ori_w,
+                         float score_threshold, ppdl_result *);         // V4 uses threshold; V3 ignores it
 int        ppdl_dump   (ppdl_ctx *, const char * dir);                  // requires init_ex(enable_dumps=1); debugging only
 int        ppdl_dump_raw(ppdl_ctx *, const char * pfx);                 // raw decoder outputs of the last infer: <pfx>logits.bin (300x25),
                                                                           // <pfx>boxes.bin (300x4), <pfx>order.bin (300x300), <pfx>sel.bin (300 i32)
@@ -86,10 +88,16 @@ void       ppdl_free   (ppdl_ctx *);
 
 ```c
 typedef struct {
-    const float   * dets;     // [300*7]
-    int32_t         num_dets; // always 300
-    const int32_t * masks;    // [300*200*200]
-    double          infer_ms; // graph compute time of this call (excludes pre/postprocess)
+    const float   * dets;      // rows of det_fields floats
+                               // V3: [label,score,x1,y1,x2,y2,order], score-descending
+                               // V4: [label,score,x1,y1,x2,y2,x3,y3,x4,y4,order], read-order sorted
+    int32_t         num_dets;  // number of valid rows (<= 300)
+    const int32_t * masks;     // V3 only; NULL for V4
+    double          infer_ms;  // graph + postprocess time of this call
+    double          graph_ms;  // graph compute only
+    int32_t         version;   // 3 or 4
+    int32_t         det_fields;// 7 (V3) or 11 (V4)
+    const float   * warp;      // V4 only: [angle, confidence, shear, kx, ky]
 } ppdl_result;
 ```
 

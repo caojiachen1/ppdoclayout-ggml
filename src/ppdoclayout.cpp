@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
+#include "ppdoclayout.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -205,6 +207,8 @@ struct model {
     ggml_backend_buffer_t wbuf = nullptr;
     ggml_context * ctx_r = nullptr;  // repacked conv weights (K*K, IC, OC), CUDA path
     ggml_backend_buffer_t rbuf = nullptr;
+    int version = 3;                 // 3 = PP-DocLayoutV3, 4 = PP-DocLayoutV4
+    float s2r_a = 1.0f;              // V4 S2R closure weight
 
     ggml_tensor * get(const std::string & name) const {
         ggml_tensor * t = ctx_w ? ggml_get_tensor(ctx_w, name.c_str()) : nullptr;
@@ -220,6 +224,8 @@ static bool load_model(model & m, const char * path, ggml_backend_t backend) {
     gp.ctx = &m.ctx_w;
     m.gctx = gguf_init_from_file(path, gp);
     if (!m.gctx) return false;
+    const int64_t vk = gguf_find_key(m.gctx, "ppdlv4.version");
+    if (vk >= 0) m.version = (int) gguf_get_val_u32(m.gctx, vk);
     m.wbuf = ggml_backend_alloc_ctx_tensors(m.ctx_w, backend);
     if (!m.wbuf) return false;
 
@@ -242,6 +248,10 @@ static bool load_model(model & m, const char * path, ggml_backend_t backend) {
         ggml_backend_tensor_set(t, buf.data(), 0, nb);
     }
     fclose(f);
+    if (m.version == 4) {
+        ggml_tensor * ta = ggml_get_tensor(m.ctx_w, "s2r.a");
+        if (ta) ggml_backend_tensor_get(ta, &m.s2r_a, 0, sizeof(float));
+    }
     return true;
 }
 
@@ -351,10 +361,16 @@ struct graph_out {
     ggml_tensor * image  = nullptr; // input ne(800,800,3,1)
     ggml_tensor * pos    = nullptr; // input ne(256,625)
     ggml_tensor * valid  = nullptr; // input ne(1,13125)
+    ggml_tensor * anchor = nullptr; // V4 input ne(10,13125), inverse-sigmoid anchors
+    ggml_tensor * coord  = nullptr; // V4 input ne(50,50,2), deform-head coordinate channels
+    ggml_tensor * eye    = nullptr; // V4 input ne(300,300), 1e4 on the diagonal
     ggml_tensor * logits = nullptr; // ne(25,300)
-    ggml_tensor * boxes  = nullptr; // ne(4,300) sigmoid cxcywh
-    ggml_tensor * order  = nullptr; // ne(300,300) raw q@k^T/8, [j + 300*i]
+    ggml_tensor * boxes  = nullptr; // V3 ne(4,300) sigmoid cxcywh; V4 ne(10,300) quad params
+    ggml_tensor * order  = nullptr; // V3 ne(300,300) raw q@k^T/8; V4 input/eye helper
     ggml_tensor * masks  = nullptr; // ne(40000,300) logits
+    ggml_tensor * rel    = nullptr; // V4 ne(300,300) fused relative-order logits
+    ggml_tensor * roor   = nullptr; // V4 ne(300,300) raw ROOR logits
+    ggml_tensor * warp   = nullptr; // V4 ne(89,2500) raw deformation-head output
     std::vector<dump_entry> dumps;
 };
 
@@ -560,6 +576,62 @@ struct builder {
         return lin(x, pfx + ".2");
     }
 
+    // 3x3 convolution with dilation d, expressed as zero-pad + p=0 convolution.
+    ggml_tensor * conv_dil(ggml_tensor * x, const std::string & name, int d, act_t a) {
+        int p = d;
+        ggml_tensor * xp = ggml_pad_ext(ctx, x, p, p, p, p, 0, 0, 0, 0);
+        ggml_tensor * w = m->get(name + ".weight");
+        ggml_tensor * b = m->get(name + ".bias");
+        ggml_tensor * r = ggml_conv_2d(ctx, w, xp, 1, 1, 0, 0, 1, 1);
+        r = ggml_add(ctx, r, ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1));
+        return act(r, a);
+    }
+
+    ggml_tensor * row(ggml_tensor * x, int i) {
+        return ggml_cont(ctx, ggml_view_2d(ctx, x, 1, x->ne[1], x->nb[1], (size_t) i * x->nb[0]));
+    }
+
+    ggml_tensor * max2(ggml_tensor * a, ggml_tensor * b) {
+        ggml_tensor * s = ggml_add(ctx, a, b);
+        ggml_tensor * d = ggml_abs(ctx, ggml_sub(ctx, a, b));
+        return ggml_scale(ctx, ggml_add(ctx, s, d), 0.5f);
+    }
+
+    ggml_tensor * min2(ggml_tensor * a, ggml_tensor * b) {
+        ggml_tensor * s = ggml_add(ctx, a, b);
+        ggml_tensor * d = ggml_abs(ctx, ggml_sub(ctx, a, b));
+        return ggml_scale(ctx, ggml_sub(ctx, s, d), 0.5f);
+    }
+
+    // V4 10-D quad parameter -> cx,cy,w,h (4,300), all graph ops.
+    ggml_tensor * quad_rect(ggml_tensor * ref) {
+        ggml_tensor * cx = row(ref, 0);
+        ggml_tensor * cy = row(ref, 1);
+        ggml_tensor * dx0 = ggml_scale_bias(ctx, row(ref, 2), 1.0f, -0.5f);
+        ggml_tensor * dy0 = ggml_scale_bias(ctx, row(ref, 3), 1.0f, -0.5f);
+        ggml_tensor * dx1 = ggml_scale_bias(ctx, row(ref, 4), 1.0f, -0.5f);
+        ggml_tensor * dy1 = ggml_scale_bias(ctx, row(ref, 5), 1.0f, -0.5f);
+        ggml_tensor * dx2 = ggml_scale_bias(ctx, row(ref, 6), 1.0f, -0.5f);
+        ggml_tensor * dy2 = ggml_scale_bias(ctx, row(ref, 7), 1.0f, -0.5f);
+        ggml_tensor * dx3 = ggml_scale_bias(ctx, row(ref, 8), 1.0f, -0.5f);
+        ggml_tensor * dy3 = ggml_scale_bias(ctx, row(ref, 9), 1.0f, -0.5f);
+        ggml_tensor * xmax = max2(max2(dx0, dx1), max2(dx2, dx3));
+        ggml_tensor * xmin = min2(min2(dx0, dx1), min2(dx2, dx3));
+        ggml_tensor * ymax = max2(max2(dy0, dy1), max2(dy2, dy3));
+        ggml_tensor * ymin = min2(min2(dy0, dy1), min2(dy2, dy3));
+        ggml_tensor * w = ggml_sub(ctx, xmax, xmin);
+        ggml_tensor * h = ggml_sub(ctx, ymax, ymin);
+        ggml_tensor * a = ggml_concat(ctx, cx, cy, 0);
+        ggml_tensor * b = ggml_concat(ctx, w, h, 0);
+        return ggml_concat(ctx, a, b, 0);
+    }
+
+    // A @ B for row-major (ne0=cols, ne1=rows) tensors.
+    ggml_tensor * matmul(ggml_tensor * a, ggml_tensor * b) {
+        ggml_tensor * at = ggml_cont(ctx, ggml_transpose(ctx, a));
+        return ggml_mul_mat(ctx, at, b);
+    }
+
     // image ne(W,H,C,1) -> sequence ne(C, W*H), token = y*W + x
     // (kept as cont(permute): feeding views of custom-op outputs into stock
     //  ops misplaces buffers under the CUDA-graph sched — see 2026-10 notes)
@@ -709,28 +781,179 @@ struct builder {
         ggml_tensor * n32 = csp(ggml_concat(ctx, d32, lat0, 2), "pan1");
         dump("n32", n32);
 
-        // mask feature head on [f8, n16, n32]
-        ggml_tensor * h0 = conv(f8, "mh0.0", 1, 1, ACT_SILU);                    // 100,64
-        ggml_tensor * h1 = conv(n16, "mh1.0", 1, 1, ACT_SILU);
-        h1 = interp(h1, 100, 100, GGML_SCALE_MODE_BILINEAR);
-        ggml_tensor * h2 = conv(n32, "mh2.0", 1, 1, ACT_SILU);
-        h2 = interp(h2, 50, 50, GGML_SCALE_MODE_BILINEAR);
-        h2 = conv(h2, "mh2.2", 1, 1, ACT_SILU);
-        h2 = interp(h2, 100, 100, GGML_SCALE_MODE_BILINEAR);
-        ggml_tensor * mf = ggml_add(ctx, ggml_add(ctx, h0, h1), h2);
-        mf = conv(mf, "mh.out", 1, 1, ACT_SILU);                                 // 100,64
-        mf = interp(mf, 200, 200, GGML_SCALE_MODE_BILINEAR);                     // 200,64
-        mf = ggml_add(ctx, mf, conv(x4, "mlat", 1, 1, ACT_SILU));
-        mf = conv(mf, "mout.base", 1, 1, ACT_SILU);
-        mf = conv(mf, "mout.conv", 1, 0, ACT_NONE);                              // 200,32
-        dump("mask_feat", mf);
+        // mask feature head on [f8, n16, n32] (V3 only)
+        if (mfeat) {
+            ggml_tensor * h0 = conv(f8, "mh0.0", 1, 1, ACT_SILU);                // 100,64
+            ggml_tensor * h1 = conv(n16, "mh1.0", 1, 1, ACT_SILU);
+            h1 = interp(h1, 100, 100, GGML_SCALE_MODE_BILINEAR);
+            ggml_tensor * h2 = conv(n32, "mh2.0", 1, 1, ACT_SILU);
+            h2 = interp(h2, 50, 50, GGML_SCALE_MODE_BILINEAR);
+            h2 = conv(h2, "mh2.2", 1, 1, ACT_SILU);
+            h2 = interp(h2, 100, 100, GGML_SCALE_MODE_BILINEAR);
+            ggml_tensor * mf = ggml_add(ctx, ggml_add(ctx, h0, h1), h2);
+            mf = conv(mf, "mh.out", 1, 1, ACT_SILU);                             // 100,64
+            mf = interp(mf, 200, 200, GGML_SCALE_MODE_BILINEAR);                 // 200,64
+            mf = ggml_add(ctx, mf, conv(x4, "mlat", 1, 1, ACT_SILU));
+            mf = conv(mf, "mout.base", 1, 1, ACT_SILU);
+            mf = conv(mf, "mout.conv", 1, 0, ACT_NONE);                          // 200,32
+            dump("mask_feat", mf);
+            *mfeat = mf;
+        }
 
-        *f8o = f8; *n16o = n16; *n32o = n32; *mfeat = mf;
+        *f8o = f8; *n16o = n16; *n32o = n32;
     }
 
     // ---- full graph
 
+    void build_v4(graph_out & go, ggml_cgraph * gf) {
+        go.image = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, IMG, IMG, 3, 1);
+        ggml_set_name(go.image, "image");
+        ggml_set_input(go.image);
+        go.pos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, DM, 625);
+        ggml_set_name(go.pos, "pos");
+        ggml_set_input(go.pos);
+        go.valid = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, NTOK);
+        ggml_set_name(go.valid, "valid");
+        ggml_set_input(go.valid);
+        go.anchor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 10, NTOK);
+        ggml_set_name(go.anchor, "anchor");
+        ggml_set_input(go.anchor);
+        go.coord = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 50, 50, 2);
+        ggml_set_name(go.coord, "coord");
+        ggml_set_input(go.coord);
+        go.eye = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, NQ, NQ);
+        ggml_set_name(go.eye, "eye");
+        ggml_set_input(go.eye);
+
+        ggml_tensor *x4, *p8, *p16, *p32;
+        backbone(go.image, &x4, &p8, &p16, &p32);
+        if (stop_after == 1) {
+            ggml_set_output(p8); ggml_set_output(p16); ggml_set_output(p32);
+            ggml_build_forward_expand(gf, p8);
+            ggml_build_forward_expand(gf, p16);
+            ggml_build_forward_expand(gf, p32);
+            return;
+        }
+
+        ggml_tensor *f8, *n16, *n32;
+        encoder(x4, p8, p16, p32, go.pos, &f8, &n16, &n32, nullptr);
+        if (stop_after == 2) {
+            ggml_set_output(f8); ggml_set_output(n16); ggml_set_output(n32);
+            ggml_build_forward_expand(gf, f8);
+            ggml_build_forward_expand(gf, n16);
+            ggml_build_forward_expand(gf, n32);
+            return;
+        }
+
+        ggml_tensor * s0 = to_seq(conv(f8,  "dec_in0", 1, 0, ACT_NONE));
+        ggml_tensor * s1 = to_seq(conv(n16, "dec_in1", 1, 0, ACT_NONE));
+        ggml_tensor * s2 = to_seq(conv(n32, "dec_in2", 1, 0, ACT_NONE));
+        ggml_tensor * source = ggml_concat(ctx, ggml_concat(ctx, s0, s1, 1), s2, 1);
+        dump("source", source);
+        if (stop_after == 3) {
+            ggml_set_output(source);
+            ggml_build_forward_expand(gf, source);
+            return;
+        }
+
+        ggml_tensor * memory = ggml_mul(ctx, source, go.valid);
+        ggml_tensor * om = ln(lin(memory, "enc_out.l"), "enc_out.ln");
+        ggml_tensor * ecls = lin(om, "score_head");
+        ggml_tensor * targs[1] = { ecls };
+        ggml_tensor * topk = ggml_custom_4d(ctx, GGML_TYPE_I32, NQ, 1, 1, 1,
+                                            targs, 1, op_topk300, 1, nullptr);
+        dump("topk_idx", topk);
+        if (gpu_convs) tag_custom_op(topk, 13);
+        ggml_tensor * target = ggml_get_rows(ctx, om, topk);
+        dump("target", target);
+
+        // V4: reference points come from the 10-D encoder box head + anchors.
+        ggml_tensor * eref = ggml_add(ctx, mlp3(om, "ebbox"), go.anchor);
+        dump("enc_ref_unact", eref);
+        ggml_tensor * ref = ggml_sigmoid(ctx, ggml_get_rows(ctx, eref, topk)); // (10,300)
+
+        ggml_tensor * x = target;
+        for (int i = 0; i < 6; i++) {
+            const std::string dp = "dec" + std::to_string(i);
+            ggml_tensor * qpos = lin(ggml_relu(ctx, lin(ref, "qpos.0")), "qpos.1");
+            ggml_tensor * qk = ggml_add(ctx, x, qpos);
+            ggml_tensor * sa = mha(qk, x, dp + ".sa");
+            x = ln(ggml_add(ctx, x, sa), dp + ".ln1");
+            ggml_tensor * z = ggml_add(ctx, x, qpos);
+            ggml_tensor * rect = quad_rect(ref);
+            ggml_tensor * value = lin(source, dp + ".ca.vp");
+            ggml_tensor * offs = lin(z, dp + ".ca.so");
+            ggml_tensor * aw = lin(z, dp + ".ca.aw");
+            ggml_tensor * cargs[4] = { ggml_cont(ctx, value), ggml_cont(ctx, offs),
+                                       ggml_cont(ctx, aw), ggml_cont(ctx, rect) };
+            ggml_tensor * ca = ggml_custom_4d(ctx, GGML_TYPE_F32, DM, NQ, 1, 1,
+                                              cargs, 4, op_msdeform, GGML_N_TASKS_MAX, nullptr);
+            tag_custom_op(ca, 2);
+            ca = lin(ca, dp + ".ca.op");
+            x = ln(ggml_add(ctx, x, ca), dp + ".ln2");
+            ggml_tensor * ff = lin(ggml_relu(ctx, lin(x, dp + ".fc1")), dp + ".fc2");
+            x = ln(ggml_add(ctx, x, ff), dp + ".ln3");
+            dump(("hidden" + std::to_string(i)).c_str(), x);
+            ggml_tensor * delta = mlp3(x, "dbbox" + std::to_string(i));
+            ref = ggml_sigmoid(ctx, ggml_add(ctx, delta, inv_sigmoid(ref)));
+        }
+
+        go.logits = lin(x, "dcls5");
+        go.boxes = ref;
+
+        ggml_tensor * oh = lin(x, "ord5");
+        ggml_tensor * q = lin(oh, "gp.q");
+        ggml_tensor * k = lin(oh, "gp.k");
+        ggml_tensor * rel_raw = ggml_scale(ctx, ggml_mul_mat(ctx, k, q), 1.0f / 8.0f);
+        ggml_tensor * rel_dir = ggml_sub(ctx, rel_raw, ggml_transpose(ctx, rel_raw));
+
+        ggml_tensor * roh = lin(x, "roor5");
+        ggml_tensor * rq = lin(roh, "rgp.q");
+        ggml_tensor * rk = lin(roh, "rgp.k");
+        ggml_tensor * roor_raw = ggml_scale(ctx, ggml_mul_mat(ctx, rk, rq), 1.0f / 8.0f);
+        go.roor = ggml_sub(ctx, roor_raw, go.eye);
+
+        // S2R closure: A = sigmoid(roor); A /= max(rowsum,1);
+        // closure = A + 0.5 A^2 + 0.25 A^3; rel = a*(closure-closure^T) + rel_dir
+        ggml_tensor * adj = ggml_sigmoid(ctx, go.roor);
+        ggml_tensor * rs = ggml_clamp(ctx, ggml_sum_rows(ctx, adj), 1.0f, FLT_MAX);
+        adj = ggml_div(ctx, adj, ggml_repeat(ctx, rs, adj));
+        ggml_tensor * a2 = matmul(adj, adj);
+        ggml_tensor * a3 = matmul(a2, adj);
+        ggml_tensor * closure = ggml_add(ctx, adj,
+            ggml_add(ctx, ggml_scale(ctx, a2, 0.5f), ggml_scale(ctx, a3, 0.25f)));
+        ggml_tensor * prop = ggml_sub(ctx, closure, ggml_transpose(ctx, closure));
+        go.rel = ggml_add(ctx, ggml_scale(ctx, prop, m->s2r_a), rel_dir);
+
+        // page-deformation head on the stride-16 feature map
+        ggml_tensor * dc = ggml_concat(ctx, n16, go.coord, 2);
+        ggml_tensor * dw = conv(dc, "dfm.0", 1, 1, ACT_RELU);
+        dw = conv_dil(dw, "dfm.2", 2, ACT_RELU);
+        dw = conv_dil(dw, "dfm.4", 4, ACT_RELU);
+        dw = conv(dw, "dfm.6", 1, 0, ACT_NONE);
+        go.warp = to_seq(dw);
+
+        ggml_set_output(go.logits);
+        ggml_set_output(go.boxes);
+        ggml_set_output(go.rel);
+        ggml_set_output(go.roor);
+        ggml_set_output(go.warp);
+        ggml_set_name(go.logits, "logits");
+        ggml_set_name(go.boxes, "boxes10");
+        ggml_set_name(go.rel, "rel");
+        ggml_set_name(go.roor, "roor");
+        ggml_set_name(go.warp, "warp_raw");
+
+        ggml_build_forward_expand(gf, go.logits);
+        ggml_build_forward_expand(gf, go.boxes);
+        ggml_build_forward_expand(gf, go.rel);
+        ggml_build_forward_expand(gf, go.roor);
+        ggml_build_forward_expand(gf, go.warp);
+        for (auto & d : go.dumps) ggml_build_forward_expand(gf, d.t);
+    }
+
     void build(graph_out & go, ggml_cgraph * gf) {
+        if (m->version == 4) { build_v4(go, gf); return; }
         out = &go;
         stop_after = getenv("PPDL_STOP") ? atoi(getenv("PPDL_STOP")) : 0;
 
@@ -922,7 +1145,377 @@ static void fill_valid_mask(std::vector<float> & vm) {
     }
 }
 
-// ---------------------------------------------------------------- postprocess
+// V4 anchors: [cx, cy, 8 corner offsets], inverse-sigmoid, invalid -> +inf.
+static void fill_anchors_v4(std::vector<float> & a) {
+    const float eps = 1e-2f;
+    a.assign((size_t) 10 * NTOK, 0.0f);
+    int t = 0;
+    for (int l = 0; l < NLVL; l++) {
+        const int W = LVL_W[l], H = LVL_H[l];
+        const float half = 0.05f * (float) std::pow(2.0f, (float) l) * 0.5f;
+        const float lo = 0.5f - half, hi = 0.5f + half;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                float v[10] = {
+                    ((float) x + 0.5f) / (float) W, ((float) y + 0.5f) / (float) H,
+                    lo, lo, hi, lo, hi, hi, lo, hi
+                };
+                bool ok = true;
+                for (int k = 0; k < 10; k++) {
+                    if (!(v[k] > eps && v[k] < 1.0f - eps)) { ok = false; break; }
+                }
+                float * p = a.data() + (size_t) t * 10;
+                for (int k = 0; k < 10; k++) {
+                    p[k] = ok ? std::log(v[k] / (1.0f - v[k])) : INFINITY;
+                }
+                t++;
+            }
+        }
+    }
+}
+
+static void fill_coord_v4(std::vector<float> & c) {
+    c.resize((size_t) 2 * 50 * 50);
+    for (int y = 0; y < 50; y++) {
+        for (int x = 0; x < 50; x++) {
+            float gx = 2.0f * ((float) x + 0.5f) / 50.0f - 1.0f;
+            float gy = 2.0f * ((float) y + 0.5f) / 50.0f - 1.0f;
+            size_t p = ((size_t) y * 50 + x) * 2;
+            c[p] = gx;
+            c[p + 1] = gy;
+        }
+    }
+}
+
+static void fill_eye_v4(std::vector<float> & e) {
+    e.assign((size_t) NQ * NQ, 0.0f);
+    for (int i = 0; i < NQ; i++) e[(size_t) i * NQ + i] = 1e4f;
+}
+
+// ---------------------------------------------------------------- V4 postprocess
+
+struct v4_edge { int i, j; float w; };
+
+static bool v4_find_cycle_dfs(int u, const std::vector<std::vector<int>> & g,
+                              std::vector<char> & vis, std::vector<char> & rec,
+                              std::vector<int> & path, std::vector<int> & out) {
+    vis[u] = 1; rec[u] = 1; path.push_back(u);
+    for (int v : g[u]) {
+        if (!vis[v]) {
+            if (v4_find_cycle_dfs(v, g, vis, rec, path, out)) return true;
+        } else if (rec[v]) {
+            auto it = std::find(path.begin(), path.end(), v);
+            out.assign(it, path.end());
+            return true;
+        }
+    }
+    path.pop_back(); rec[u] = 0;
+    return false;
+}
+
+static bool v4_find_cycle(int n, const std::vector<v4_edge> & edges, std::vector<int> & cyc) {
+    std::vector<std::vector<int>> g(n);
+    for (auto & e : edges) g[e.i].push_back(e.j);
+    std::vector<char> vis(n, 0), rec(n, 0);
+    std::vector<int> path;
+    for (int i = 0; i < n; i++) {
+        if (!vis[i] && v4_find_cycle_dfs(i, g, vis, rec, path, cyc)) return true;
+    }
+    return false;
+}
+
+static std::vector<v4_edge> v4_remove_cycles(int n, std::vector<v4_edge> edges) {
+    std::vector<int> cyc;
+    while (v4_find_cycle(n, edges, cyc)) {
+        int min_pos = -1; float min_w = FLT_MAX;
+        for (size_t k = 0; k < cyc.size(); k++) {
+            int a = cyc[k], b = cyc[(k + 1) % cyc.size()];
+            for (size_t p = 0; p < edges.size(); p++) {
+                if (edges[p].i == a && edges[p].j == b && edges[p].w < min_w) {
+                    min_w = edges[p].w; min_pos = (int) p;
+                }
+            }
+        }
+        if (min_pos < 0) break;
+        edges.erase(edges.begin() + min_pos);
+    }
+    return edges;
+}
+
+static std::vector<int> v4_topological_sort(int n, const std::vector<std::pair<int,int>> & edges,
+                                            const std::vector<float> & rel) {
+    std::vector<int> indeg(n, 0);
+    std::vector<std::vector<int>> g(n);
+    for (auto & e : edges) { g[e.first].push_back(e.second); indeg[e.second]++; }
+    std::vector<int> cand;
+    for (int i = 0; i < n; i++) if (!indeg[i]) cand.push_back(i);
+    std::vector<int> out;
+    while (!cand.empty()) {
+        int best = cand[0];
+        if (cand.size() > 1) {
+            float best_score = -1.0f;
+            for (int c : cand) {
+                float s = 0.0f;
+                for (int o : cand) if (o != c) s += rel[(size_t) c * n + o];
+                if (s > best_score || (s == best_score && c < best)) { best_score = s; best = c; }
+            }
+        }
+        cand.erase(std::find(cand.begin(), cand.end(), best));
+        out.push_back(best);
+        for (int nb : g[best]) if (--indeg[nb] == 0) cand.push_back(nb);
+    }
+    return out;
+}
+
+static std::vector<std::vector<int>> v4_components(int n, const std::vector<v4_edge> & edges) {
+    std::vector<int> par(n);
+    std::iota(par.begin(), par.end(), 0);
+    std::function<int(int)> find = [&](int x) {
+        while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; }
+        return x;
+    };
+    for (auto & e : edges) {
+        int a = find(e.i), b = find(e.j);
+        if (a != b) par[a] = b;
+    }
+    std::vector<int> root_idx(n, -1);
+    std::vector<std::vector<int>> comps;
+    for (int i = 0; i < n; i++) {
+        int r = find(i);
+        if (root_idx[r] < 0) { root_idx[r] = (int) comps.size(); comps.push_back({}); }
+        comps[root_idx[r]].push_back(i);
+    }
+    return comps;
+}
+
+static std::vector<int> v4_order_single(int n, const std::vector<float> & roor,
+                                        const std::vector<float> & rel) {
+    std::vector<v4_edge> edges;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+            if (i != j && roor[(size_t) i * n + j] > 0.0f)
+                edges.push_back({i, j, roor[(size_t) i * n + j]});
+    edges = v4_remove_cycles(n, edges);
+    std::vector<std::vector<int>> comps = v4_components(n, edges);
+
+    std::vector<float> rs((size_t) n * n, 0.0f);
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            if (i == j) continue;
+            float v = rel[(size_t) i * n + j];
+            float a = std::exp(-std::fabs(v));
+            rs[(size_t) i * n + j] = v >= 0.0f ? 1.0f / (1.0f + a) : a / (1.0f + a);
+        }
+    }
+    std::vector<float> votes(n, 0.0f);
+    for (int j = 0; j < n; j++) {
+        float s = 0.0f;
+        for (int i = 0; i < n; i++) s += rs[(size_t) i * n + j];
+        votes[j] = s;
+    }
+
+    std::vector<std::vector<int>> seqs(comps.size());
+    for (size_t ci = 0; ci < comps.size(); ci++) {
+        auto comp = comps[ci];
+        if (comp.size() == 1) { seqs[ci] = comp; continue; }
+        std::sort(comp.begin(), comp.end());
+        int m = (int) comp.size();
+        std::vector<int> old2new(n, -1);
+        for (int k = 0; k < m; k++) old2new[comp[k]] = k;
+        std::vector<std::pair<int,int>> mapped;
+        for (auto & e : edges) {
+            if (old2new[e.i] >= 0 && old2new[e.j] >= 0)
+                mapped.push_back({old2new[e.i], old2new[e.j]});
+        }
+        std::vector<float> local((size_t) m * m);
+        for (int a = 0; a < m; a++)
+            for (int b = 0; b < m; b++)
+                local[(size_t) a * m + b] = rs[(size_t) comp[a] * n + comp[b]];
+        auto lo = v4_topological_sort(m, mapped, local);
+        seqs[ci].resize(m);
+        for (int k = 0; k < m; k++) seqs[ci][k] = comp[lo[k]];
+    }
+
+    std::vector<std::pair<float,int>> avg;
+    for (size_t ci = 0; ci < comps.size(); ci++) {
+        float s = 0.0f;
+        for (int v : comps[ci]) s += votes[v];
+        avg.push_back({s / (float) comps[ci].size(), (int) ci});
+    }
+    std::stable_sort(avg.begin(), avg.end(), [](auto & a, auto & b) { return a.first < b.first; });
+    std::vector<int> order_list, pos(n, 0);
+    for (auto & p : avg) order_list.insert(order_list.end(), seqs[p.second].begin(), seqs[p.second].end());
+    for (int r = 0; r < n; r++) pos[order_list[r]] = r;
+    return pos;
+}
+
+static float v4_quad_area(const float * q) {
+    float a = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) % 4;
+        a += q[2 * i] * q[2 * j + 1] - q[2 * j] * q[2 * i + 1];
+    }
+    return std::fabs(a) * 0.5f;
+}
+
+struct v4_det {
+    int q, c;
+    float score;
+    float quad[8];
+    float xmin, ymin, xmax, ymax;
+    int order;
+};
+
+// V4 deform head: 89x2500 raw -> [angle, confidence, shear, kx, ky].
+static void v4_warp_params(const std::vector<float> & raw, const std::vector<float> & centers,
+                           std::vector<float> & out) {
+    out.assign(5, 0.0f);
+    if (raw.size() < (size_t) 89 * 2500 || centers.size() < 41) return;
+    const int P = 2500;
+    std::vector<float> att(P), v(88, 0.0f);
+    float amax = -FLT_MAX;
+    for (int p = 0; p < P; p++) amax = std::max(amax, raw[p]);
+    float asum = 0.0f;
+    for (int p = 0; p < P; p++) { att[p] = std::exp(raw[p] - amax); asum += att[p]; }
+    for (int p = 0; p < P; p++) att[p] /= asum;
+    for (int j = 0; j < 88; j++) {
+        const float * r = raw.data() + (size_t) (j + 1) * P;
+        float s = 0.0f;
+        for (int p = 0; p < P; p++) s += att[p] * r[p];
+        v[j] = s;
+    }
+    // quadrant softmax over the first 4 values
+    float qmax = *std::max_element(v.begin(), v.begin() + 4);
+    float qsum = 0.0f, prob[4];
+    for (int i = 0; i < 4; i++) { prob[i] = std::exp(v[i] - qmax); qsum += prob[i]; }
+    int quad = 0;
+    for (int i = 0; i < 4; i++) { prob[i] /= qsum; if (prob[i] > prob[quad]) quad = i; }
+
+    auto softmax_weight = [&](int off, int n) {
+        float mx = -FLT_MAX;
+        for (int i = 0; i < n; i++) mx = std::max(mx, v[off + i]);
+        float sum = 0.0f;
+        for (int i = 0; i < n; i++) sum += std::exp(v[off + i] - mx);
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++) acc += std::exp(v[off + i] - mx) / sum * centers[i];
+        return acc;
+    };
+
+    float angle = 90.0f * (float) quad + 45.0f * v[4];
+    while (angle >= 180.0f) angle -= 360.0f;
+    while (angle < -180.0f) angle += 360.0f;
+    out[0] = angle;
+    out[1] = prob[quad];
+    out[2] = 45.0f * v[5];
+    out[3] = softmax_weight(6, 41);
+    out[4] = softmax_weight(47, 41);
+}
+
+static void postprocess_v4(const std::vector<float> & logits,  // (300,25)
+                           const std::vector<float> & boxes,   // (300,10) quad params
+                           const std::vector<float> & rel,     // (300,300) fused
+                           const std::vector<float> & roor,    // (300,300) raw
+                           int ori_h, int ori_w, float thr,
+                           std::vector<float> & out0,
+                           std::vector<int32_t> & sel_out) {
+    std::vector<float> scores((size_t) NQ * NC);
+    for (size_t i = 0; i < scores.size(); i++) scores[i] = 1.0f / (1.0f + std::exp(-logits[i]));
+    std::vector<int> fi(scores.size());
+    std::iota(fi.begin(), fi.end(), 0);
+    std::partial_sort(fi.begin(), fi.begin() + NQ, fi.end(), [&](int a, int b) {
+        if (scores[a] != scores[b]) return scores[a] > scores[b];
+        return a < b;
+    });
+    sel_out.assign(fi.begin(), fi.begin() + NQ);
+
+    const float oh = (float) ori_h, ow = (float) ori_w;
+    std::vector<v4_det> dets;
+    for (int r = 0; r < NQ; r++) {
+        int flat = fi[r], q = flat / NC, c = flat % NC;
+        float score = scores[flat];
+        if (score <= thr) continue;
+        const float * b = boxes.data() + (size_t) q * 10;
+        float cx = b[0], cy = b[1];
+        float quad[8];
+        for (int k = 0; k < 4; k++) {
+            quad[2 * k]     = (cx + b[2 + 2 * k] - 0.5f) * ow;
+            quad[2 * k + 1] = (cy + b[3 + 2 * k] - 0.5f) * oh;
+        }
+        v4_det d{q, c, score, {0}, 0, 0, 0, 0, 0};
+        std::memcpy(d.quad, quad, sizeof(quad));
+        d.xmin = std::min({quad[0], quad[2], quad[4], quad[6]});
+        d.xmax = std::max({quad[0], quad[2], quad[4], quad[6]});
+        d.ymin = std::min({quad[1], quad[3], quad[5], quad[7]});
+        d.ymax = std::max({quad[1], quad[3], quad[5], quad[7]});
+        dets.push_back(d);
+    }
+    if (dets.empty()) { out0.clear(); return; }
+
+    std::vector<int> uniq;
+    for (auto & d : dets) uniq.push_back(d.q);
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    int m = (int) uniq.size();
+    std::vector<int> q2u(NQ, -1);
+    for (int k = 0; k < m; k++) q2u[uniq[k]] = k;
+    std::vector<float> sub_rel((size_t) m * m), sub_roor((size_t) m * m);
+    for (int a = 0; a < m; a++) {
+        for (int b = 0; b < m; b++) {
+            sub_rel[(size_t) a * m + b]  = rel[(size_t) uniq[a] * NQ + uniq[b]];
+            sub_roor[(size_t) a * m + b] = roor[(size_t) uniq[a] * NQ + uniq[b]];
+        }
+    }
+    std::vector<int> pos = v4_order_single(m, sub_roor, sub_rel);
+    for (auto & d : dets) d.order = pos[q2u[d.q]];
+
+    // drop page-covering image blocks
+    const float page_area = (float) ori_w * (float) ori_h;
+    const float area_thr = (ori_w > ori_h ? 0.82f : 0.93f) * page_area;
+    std::vector<v4_det> kept;
+    for (auto & d : dets) {
+        if (d.c == 14 && dets.size() > 1 && v4_quad_area(d.quad) > area_thr) continue;
+        kept.push_back(d);
+    }
+
+    // conservative duplicate removal (AABB IoU >= 0.8), visual blocks exempt
+    std::vector<char> drop(kept.size(), 0);
+    for (size_t i = 0; i < kept.size(); i++) {
+        if (drop[i]) continue;
+        for (size_t j = i + 1; j < kept.size(); j++) {
+            if (drop[j]) continue;
+            bool vi = (kept[i].c == 3 || kept[i].c == 14 || kept[i].c == 20 || kept[i].c == 21);
+            bool vj = (kept[j].c == 3 || kept[j].c == 14 || kept[j].c == 20 || kept[j].c == 21);
+            if (vi && vj) continue;
+            float iw = std::max(0.0f, std::min(kept[i].xmax, kept[j].xmax) - std::max(kept[i].xmin, kept[j].xmin));
+            float ih = std::max(0.0f, std::min(kept[i].ymax, kept[j].ymax) - std::max(kept[i].ymin, kept[j].ymin));
+            float inter = iw * ih;
+            float aa = (kept[i].xmax - kept[i].xmin) * (kept[i].ymax - kept[i].ymin);
+            float bb = (kept[j].xmax - kept[j].xmin) * (kept[j].ymax - kept[j].ymin);
+            float uni = aa + bb - inter;
+            if (uni > 0.0f && inter / uni >= 0.8f) {
+                if (kept[i].score >= kept[j].score) drop[j] = 1;
+                else { drop[i] = 1; break; }
+            }
+        }
+    }
+    std::vector<v4_det> final;
+    for (size_t i = 0; i < kept.size(); i++) if (!drop[i]) final.push_back(kept[i]);
+    std::sort(final.begin(), final.end(), [](auto & a, auto & b) {
+        if (a.order != b.order) return a.order < b.order;
+        return a.score > b.score;
+    });
+
+    out0.resize(final.size() * PPDL_V4_DET_FIELDS);
+    for (size_t i = 0; i < final.size(); i++) {
+        auto & d = final[i];
+        float * o = out0.data() + i * PPDL_V4_DET_FIELDS;
+        o[0] = (float) d.c;
+        o[1] = d.score;
+        std::memcpy(o + 2, d.quad, 8 * sizeof(float));
+        o[10] = (float) d.order;
+    }
+}
+
 
 static void postprocess(const std::vector<float> & logits,  // (300,25) row-major [q*25+c]
                         const std::vector<float> & boxes,   // (300,4)  [q*4+k] cxcywh
@@ -1051,7 +1644,7 @@ static void prof_report(const prof_ctx & p) {
 
 // ---------------------------------------------------------------- C API
 
-#include "ppdoclayout.h"
+// ---------------------------------------------------------------- C API
 
 struct ppdl_ctx {
     model m;
@@ -1064,9 +1657,15 @@ struct ppdl_ctx {
     std::vector<float>   out0;
     std::vector<int32_t> out2;
     std::vector<float>   raw_logits;   // (300,25)
-    std::vector<float>   raw_boxes;    // (300,4) sigmoid cxcywh
-    std::vector<float>   raw_order;    // (300,300)
+    std::vector<float>   raw_boxes;    // (300,4) V3 cxcywh / (300,10) V4 quad params
+    std::vector<float>   raw_order;    // (300,300) V3 order / V4 fused rel
+    std::vector<float>   raw_roor;     // (300,300) V4 raw ROOR logits
+    std::vector<float>   raw_warp;     // (89,2500) V4 deform head
+    std::vector<float>   warp;         // V4 [5]
+    std::vector<float>   warp_centers; // V4 deform bin centers (41)
     std::vector<int32_t> raw_sel;      // flat indices chosen by postprocess top-300
+    int32_t              det_fields = 7;
+    int32_t              num_dets = NQ;
     prof_ctx prof;
     bool profile = false;
 };
@@ -1142,6 +1741,21 @@ extern "C" PPDL_API ppdl_ctx * ppdl_init_ex(const char * model_path, int backend
     fill_valid_mask(vm);
     if (c->go.pos->buffer) ggml_backend_tensor_set(c->go.pos, pos.data(), 0, pos.size() * 4);
     if (c->go.valid->buffer) ggml_backend_tensor_set(c->go.valid, vm.data(), 0, vm.size() * 4);
+    if (c->m.version == 4) {
+        std::vector<float> anchor, coord, eye;
+        fill_anchors_v4(anchor);
+        fill_coord_v4(coord);
+        fill_eye_v4(eye);
+        ggml_backend_tensor_set(c->go.anchor, anchor.data(), 0, anchor.size() * 4);
+        ggml_backend_tensor_set(c->go.coord, coord.data(), 0, coord.size() * 4);
+        ggml_backend_tensor_set(c->go.eye, eye.data(), 0, eye.size() * 4);
+        c->det_fields = PPDL_V4_DET_FIELDS;
+        ggml_tensor * bc = ggml_get_tensor(c->m.ctx_w, "dfm.bin_centers");
+        if (bc) {
+            c->warp_centers.resize(41);
+            ggml_backend_tensor_get(bc, c->warp_centers.data(), 0, 41 * sizeof(float));
+        }
+    }
     return c;
 }
 
@@ -1151,6 +1765,12 @@ extern "C" PPDL_API ppdl_ctx * ppdl_init(const char * model_path, int backend) {
 
 extern "C" PPDL_API int ppdl_infer(ppdl_ctx * c, const float * image_chw,
                                    int ori_h, int ori_w, ppdl_result * result) {
+    return ppdl_infer_ex(c, image_chw, ori_h, ori_w, 0.0f, result);
+}
+
+extern "C" PPDL_API int ppdl_infer_ex(ppdl_ctx * c, const float * image_chw,
+                                      int ori_h, int ori_w, float score_threshold,
+                                      ppdl_result * result) {
     if (!c || !image_chw || !result) return 1;
     if (ori_h <= 0 || ori_w <= 0) return 1;
 
@@ -1168,25 +1788,54 @@ extern "C" PPDL_API int ppdl_infer(ppdl_ctx * c, const float * image_chw,
 
     if (!c->go.logits) { // truncated graph: timing only (PPDL_STOP)
         result->dets = nullptr; result->num_dets = 0; result->masks = nullptr;
-        result->infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        result->infer_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        result->graph_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        result->version = c->m.version; result->det_fields = c->det_fields;
+        result->warp = nullptr;
         return 0;
     }
-    std::vector<float> logits((size_t) NQ * NC), boxes((size_t) NQ * 4);
-    std::vector<float> order((size_t) NQ * NQ), maskl((size_t) NQ * MASK_PIX);
+
+    std::vector<float> logits((size_t) NQ * NC);
     ggml_backend_tensor_get(c->go.logits, logits.data(), 0, logits.size() * 4);
-    ggml_backend_tensor_get(c->go.boxes,  boxes.data(),  0, boxes.size() * 4);
-    ggml_backend_tensor_get(c->go.order,  order.data(),  0, order.size() * 4);
-    if (c->go.masks) {
-        ggml_backend_tensor_get(c->go.masks,  maskl.data(),  0, maskl.size() * 4);
+    c->raw_logits = logits;
+    c->raw_sel.clear();
+
+    if (c->m.version == 4) {
+        std::vector<float> boxes((size_t) NQ * 10);
+        std::vector<float> rel((size_t) NQ * NQ), roor((size_t) NQ * NQ);
+        std::vector<float> warp_raw((size_t) 89 * 2500);
+        ggml_backend_tensor_get(c->go.boxes, boxes.data(), 0, boxes.size() * 4);
+        ggml_backend_tensor_get(c->go.rel, rel.data(), 0, rel.size() * 4);
+        ggml_backend_tensor_get(c->go.roor, roor.data(), 0, roor.size() * 4);
+        ggml_backend_tensor_get(c->go.warp, warp_raw.data(), 0, warp_raw.size() * 4);
+        c->raw_boxes = boxes; c->raw_order = rel; c->raw_roor = roor; c->raw_warp = warp_raw;
+        postprocess_v4(logits, boxes, rel, roor, ori_h, ori_w, score_threshold,
+                       c->out0, c->raw_sel);
+        v4_warp_params(warp_raw, c->warp_centers, c->warp);
+        c->num_dets = (int32_t) (c->out0.size() / PPDL_V4_DET_FIELDS);
+        result->masks = nullptr;
+        result->warp = c->warp.data();
+    } else {
+        std::vector<float> boxes((size_t) NQ * 4);
+        std::vector<float> order((size_t) NQ * NQ), maskl((size_t) NQ * MASK_PIX);
+        ggml_backend_tensor_get(c->go.boxes, boxes.data(), 0, boxes.size() * 4);
+        ggml_backend_tensor_get(c->go.order, order.data(), 0, order.size() * 4);
+        if (c->go.masks) ggml_backend_tensor_get(c->go.masks, maskl.data(), 0, maskl.size() * 4);
+        c->raw_boxes = boxes; c->raw_order = order;
+        postprocess(logits, boxes, order, maskl, ori_h, ori_w, c->out0, c->out2, &c->raw_sel);
+        c->num_dets = NQ;
+        result->masks = c->out2.data();
+        result->warp = nullptr;
     }
 
-    c->raw_logits = logits; c->raw_boxes = boxes; c->raw_order = order;
-    postprocess(logits, boxes, order, maskl, ori_h, ori_w, c->out0, c->out2, &c->raw_sel);
-
-    result->dets     = c->out0.data();
-    result->num_dets = NQ;
-    result->masks    = c->out2.data();
-    result->infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    result->dets = c->out0.data();
+    result->num_dets = c->num_dets;
+    result->version = c->m.version;
+    result->det_fields = c->det_fields;
+    result->infer_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    result->graph_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return 0;
 }
 
@@ -1219,6 +1868,11 @@ extern "C" PPDL_API int ppdl_dump_raw(ppdl_ctx * c, const char * pfx) {
     write_file(std::string(pfx) + "boxes.bin",  c->raw_boxes.data(),  c->raw_boxes.size() * 4);
     write_file(std::string(pfx) + "order.bin",  c->raw_order.data(),  c->raw_order.size() * 4);
     write_file(std::string(pfx) + "sel.bin",    c->raw_sel.data(),    c->raw_sel.size() * 4);
+    if (c->m.version == 4) {
+        write_file(std::string(pfx) + "roor.bin", c->raw_roor.data(), c->raw_roor.size() * 4);
+        write_file(std::string(pfx) + "warp_raw.bin", c->raw_warp.data(), c->raw_warp.size() * 4);
+        write_file(std::string(pfx) + "warp.bin", c->warp.data(), c->warp.size() * 4);
+    }
     return 0;
 }
 

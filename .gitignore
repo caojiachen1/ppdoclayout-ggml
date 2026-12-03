@@ -30,14 +30,22 @@ reference/
 Thumbs.db
 .DS_Store
 
-# bench harness: corpus + generated inputs/oracle are large
-bench/corpus/
+# local benchmark/oracle harness: kept on disk, not part of the repo
+bench/
 bench/inputs/
 bench/oracle/
 bench/ggml_out/
 __pycache__/
 bench/dv/
 bench/smoke/
+
+# V4 lab: generated inputs/oracle, outputs, and analysis docs stay on disk
+bench/inputs_v4/
+bench/v4/oracle/
+bench/v4/outputs/
+bench/v4/results/
+models/v4_safetensors/
+docs/v4/
 
 # bulk oracle artifacts
 bench/dbgout/

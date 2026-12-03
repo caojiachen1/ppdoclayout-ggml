@@ -78,6 +78,8 @@ copy /Y build-cuda\bin\Release\*.dll build-cuda\Release\
 ppdl_ctx * ppdl_init   (const char * model_path, int backend);          // backend: PPDL_BACKEND_CPU / PPDL_BACKEND_CUDA
 ppdl_ctx * ppdl_init_ex(const char * model_path, int backend, int enable_dumps);
 int        ppdl_infer  (ppdl_ctx *, const float * image_chw, int ori_h, int ori_w, ppdl_result *);
+int        ppdl_infer_ex(ppdl_ctx *, const float * image_chw, int ori_h, int ori_w,
+                         float score_threshold, ppdl_result *);          // V4 使用阈值，V3 忽略
 int        ppdl_dump   (ppdl_ctx *, const char * dir);                  // 需 init_ex(enable_dumps=1)，调试用
 int        ppdl_dump_raw(ppdl_ctx *, const char * pfx);                 // 导出上次推理的解码器原始输出：<pfx>logits.bin (300x25)、
                                                                           // <pfx>boxes.bin (300x4)、<pfx>order.bin (300x300)、<pfx>sel.bin (300 个 i32)
@@ -86,10 +88,16 @@ void       ppdl_free   (ppdl_ctx *);
 
 ```c
 typedef struct {
-    const float   * dets;     // [300*7]
-    int32_t         num_dets; // 恒为 300
-    const int32_t * masks;    // [300*200*200]
-    double          infer_ms; // 本次图计算耗时（不含预/后处理）
+    const float   * dets;      // 每行 det_fields 个 float
+                               // V3: [label,score,x1,y1,x2,y2,order]，按分数降序
+                               // V4: [label,score,x1,y1,x2,y2,x3,y3,x4,y4,order]，按阅读顺序
+    int32_t         num_dets;  // 有效行数（<= 300）
+    const int32_t * masks;     // 仅 V3；V4 为 NULL
+    double          infer_ms;  // 本次图计算 + 后处理耗时
+    double          graph_ms;  // 仅图计算耗时
+    int32_t         version;   // 3 或 4
+    int32_t         det_fields;// 7（V3）或 11（V4）
+    const float   * warp;      // 仅 V4：[angle, confidence, shear, kx, ky]
 } ppdl_result;
 ```
 

@@ -49,6 +49,7 @@ pub struct CpuNet {
     valid: Vec<f32>,
     anchor: Vec<f32>,
     coord: Vec<f32>,
+    pub warp_centers: Vec<f32>,
     pub s2r_a: f32,
 }
 
@@ -109,8 +110,8 @@ fn specs() -> Vec<Spec> {
     push!("dec_in1", 1, 1, 0, 1, Act::None);
     push!("dec_in2", 1, 1, 0, 1, Act::None);
     push!("dfm.0", 3, 1, 1, 1, Act::Relu);
-    push!("dfm.2", 3, 1, 1, 2, Act::Relu);
-    push!("dfm.4", 3, 1, 1, 4, Act::Relu);
+    push!("dfm.2", 3, 1, 2, 2, Act::Relu);
+    push!("dfm.4", 3, 1, 4, 4, Act::Relu);
     push!("dfm.6", 1, 1, 0, 1, Act::None);
     v
 }
@@ -245,7 +246,18 @@ impl CpuNet {
             }
         }
 
-        Ok(CpuNet { convs, dws, lins, lns, pos, valid, anchor, coord, s2r_a: g.s2r_a })
+        Ok(CpuNet {
+            convs,
+            dws,
+            lins,
+            lns,
+            pos,
+            valid,
+            anchor,
+            coord,
+            warp_centers: g.f32("dfm.bin_centers")?.to_vec(),
+            s2r_a: g.s2r_a,
+        })
     }
 
     fn threads(&self) -> usize {
@@ -347,6 +359,7 @@ impl CpuNet {
         let img = Tensor::from_chw(img_chw, IMG, IMG, 3);
 
         let stem1 = self.conv("stem1", &img)?;
+        dump_tensor("stem1", &stem1);
         let s1p = pad_rb(&stem1);
         let a2a = self.conv("stem2a", &s1p)?;
         let a2ap = pad_rb(&a2a);
@@ -355,10 +368,13 @@ impl CpuNet {
         let s1c = Tensor::concat(&[&pl, &a2b]);
         let s3 = self.conv("stem3", &s1c)?;
         let x0 = self.conv("stem4", &s3)?;
+        dump_tensor("stem4", &x0);
 
         let st0 = self.hg_block(&x0, "st0.b0", false)?;
+        dump_tensor("st0", &st0);
         let ds1 = self.conv("st1.ds", &st0)?;
         let st1 = self.hg_block(&ds1, "st1.b0", false)?;
+        dump_tensor("st1", &st1);
 
         let ds2 = self.conv("st2.ds", &st1)?;
         let b0 = self.hg_block(&ds2, "st2.b0", true)?;
@@ -368,24 +384,31 @@ impl CpuNet {
         let b2 = self.hg_block(&st2, "st2.b2", true)?;
         let mut st2b = st2;
         st2b.add_inplace(&b2);
+        dump_tensor("st2", &st2b);
 
         let ds3 = self.conv("st3.ds", &st2b)?;
         let st3 = self.hg_block(&ds3, "st3.b0", true)?;
+        dump_tensor("st3", &st3);
         Ok(Backbone { st1, st2: st2b, st3, stem4: x0, st0 })
     }
 
     fn hg_block(&self, x: &Tensor, pfx: &str, light: bool) -> Result<Tensor> {
-        let mut parts: Vec<Tensor> = vec![x.clone()];
+        let mut parts: Vec<Tensor> = Vec::with_capacity(7);
         let mut cur = x.clone();
+        parts.push(cur.clone());
         for i in 0..6 {
-            cur = if light {
+            let next = if light {
                 let a = self.conv(&format!("{pfx}.l{i}.c1"), &cur)?;
                 self.conv(&format!("{pfx}.l{i}.c2"), &a)?
             } else {
                 self.conv(&format!("{pfx}.l{i}"), &cur)?
             };
-            parts.push(cur.clone());
+            if i > 0 {
+                parts.push(cur);
+            }
+            cur = next;
         }
+        parts.push(cur);
         let refs: Vec<&Tensor> = parts.iter().collect();
         let joined = Tensor::concat(&refs);
         let agg = self.conv(&format!("{pfx}.agg0"), &joined)?;
@@ -432,47 +455,52 @@ impl CpuNet {
             k.data.as_ptr() as usize,
             v.data.as_ptr() as usize,
         );
+        let nk = k.data.len() / DM;
+        // Keys beyond a few thousand are the cross-attention case (13125
+        // tokens); split those over query blocks so all cores stay busy.
+        let nblk = if nk >= 4096 { 2 } else { 1 };
+        let per = t.div_ceil(nblk);
         std::thread::scope(|s| {
             for hh in 0..NHEAD {
-                s.spawn(move || unsafe {
-                    let o = std::slice::from_raw_parts_mut(addr as *mut f32, t * DM);
-                    let (qp, kp, vp) = (qp as *const f32, kp as *const f32, vp as *const f32);
-                    let mut sc = vec![0f32; t];
-                    let off = hh * HDIM;
-                    for i in 0..t {
-                        let qv = qp.add(i * DM + off);
-                        let mut mx = f32::NEG_INFINITY;
-                        for (j, sj) in sc.iter_mut().enumerate() {
-                            let d = dot32(qv, kp.add(j * DM + off)) * scale;
-                            *sj = d;
-                            if d > mx {
-                                mx = d;
+                for bi in 0..nblk {
+                    s.spawn(move || unsafe {
+                        let o = std::slice::from_raw_parts_mut(addr as *mut f32, t * DM);
+                        let (qp, kp, vp) = (qp as *const f32, kp as *const f32, vp as *const f32);
+                        let mut sc = vec![0f32; nk];
+                        let off = hh * HDIM;
+                        let i0 = bi * per;
+                        let i1 = (i0 + per).min(t);
+                        for i in i0..i1 {
+                            let qv = qp.add(i * DM + off);
+                            let mut mx = f32::NEG_INFINITY;
+                            for (j, sj) in sc.iter_mut().enumerate() {
+                                let d = dot32(qv, kp.add(j * DM + off)) * scale;
+                                *sj = d;
+                                if d > mx {
+                                    mx = d;
+                                }
                             }
+                            let mut sum = 0f32;
+                            for sj in sc.iter_mut() {
+                                let e = (*sj - mx).exp();
+                                *sj = e;
+                                sum += e;
+                            }
+                            let inv = 1.0 / sum;
+                            let dst = o.as_mut_ptr().add(i * DM + off);
+                            let mut acc0 = _mm512_setzero_ps();
+                            let mut acc1 = _mm512_setzero_ps();
+                            for (j, sj) in sc.iter().enumerate() {
+                                let w = _mm512_set1_ps(*sj * inv);
+                                let vv = vp.add(j * DM + off);
+                                acc0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vv), acc0);
+                                acc1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vv.add(16)), acc1);
+                            }
+                            _mm512_storeu_ps(dst, acc0);
+                            _mm512_storeu_ps(dst.add(16), acc1);
                         }
-                        let mut sum = 0f32;
-                        for sj in sc.iter_mut() {
-                            let e = (*sj - mx).exp();
-                            *sj = e;
-                            sum += e;
-                        }
-                        let inv = 1.0 / sum;
-                        let dst = o.as_mut_ptr().add(i * DM + off);
-                        let _ = vp;
-                        for d in 0..HDIM {
-                            *dst.add(d) = 0.0;
-                        }
-                        for (j, sj) in sc.iter().enumerate() {
-                            let w = *sj * inv;
-                            let vv = vp.add(j * DM + off);
-                            let a = _mm512_loadu_ps(dst);
-                            let b = _mm512_loadu_ps(dst.add(16));
-                            let a = _mm512_fmadd_ps(_mm512_set1_ps(w), _mm512_loadu_ps(vv), a);
-                            let b = _mm512_fmadd_ps(_mm512_set1_ps(w), _mm512_loadu_ps(vv.add(16)), b);
-                            _mm512_storeu_ps(dst, a);
-                            _mm512_storeu_ps(dst.add(16), b);
-                        }
-                    }
-                });
+                    });
+                }
             }
         });
         Tensor::from_vec(t, 1, DM, out)
@@ -576,8 +604,11 @@ impl CpuNet {
         lap!("backbone");
 
         let p8 = self.conv("enc_in0", &bb.st1)?;
+        dump_tensor("p8", &p8);
         let p16 = self.conv("enc_in1", &bb.st2)?;
+        dump_tensor("p16", &p16);
         let p32 = self.conv("enc_in2", &bb.st3)?;
+        dump_tensor("p32_in", &p32);
         lap!("enc_in");
 
         // AIFI over the 25x25 grid
@@ -587,7 +618,8 @@ impl CpuNet {
         }
         let qk = Tensor::from_vec(625, 1, DM, qk);
         let at = self.mha(&qk, &p32_as_seq(&p32), 625, "aifi")?;
-        let mut x1 = Tensor::add(&qk, &at);
+        // The residual is the pre-position input, not the position-added query.
+        let mut x1 = Tensor::add(&p32, &at);
         self.ln_inplace(&mut x1, "aifi.ln1")?;
         let f1 = self.linear(&x1, "aifi.fc1", Act::None)?;
         let mut f1 = f1;
@@ -597,19 +629,27 @@ impl CpuNet {
         self.ln_inplace(&mut p32seq, "aifi.ln2")?;
         lap!("aifi");
         let p32 = Tensor::from_vec(25, 25, DM, p32seq.data.clone());
+        dump_tensor("p32", &p32);
 
         // FPN + PAN
         let lat0 = self.conv("lat0", &p32)?;
+        dump_tensor("lat0", &lat0);
         let up0 = lat0.upsample2();
         let f16 = self.csp(&[&up0, &p16], "fpn0")?;
+        dump_tensor("f16", &f16);
         let lat1 = self.conv("lat1", &f16)?;
+        dump_tensor("lat1", &lat1);
         let up1 = lat1.upsample2();
         let f8 = self.csp(&[&up1, &p8], "fpn1")?;
+        dump_tensor("f8", &f8);
 
         let d16 = self.conv("pand0", &f8)?;
+        dump_tensor("d16", &d16);
         let n16 = self.csp(&[&d16, &lat1], "pan0")?;
+        dump_tensor("n16", &n16);
         let d32 = self.conv("pand1", &n16)?;
         let n32 = self.csp(&[&d32, &lat0], "pan1")?;
+        dump_tensor("n32", &n32);
         lap!("fpn_pan");
 
         // decoder input sequence
@@ -620,18 +660,25 @@ impl CpuNet {
         source.extend_from_slice(&d0.data);
         source.extend_from_slice(&d1.data);
         source.extend_from_slice(&d2.data);
+        // `source` stays unmasked: cross-attention reads it as-is, exactly like the
+        // CUDA graph. Only the encoder input below is masked.
+        let source = Tensor::from_vec(NTOK, 1, DM, source);
+        dump_tensor("source", &source);
+        let mut memory = source.data.clone();
         for (t, v) in self.valid.iter().enumerate() {
             if *v == 0.0 {
-                let row = &mut source[t * DM..t * DM + DM];
+                let row = &mut memory[t * DM..t * DM + DM];
                 row.fill(0.0);
             }
         }
-        let source = Tensor::from_vec(NTOK, 1, DM, source);
+        let memory = Tensor::from_vec(NTOK, 1, DM, memory);
         lap!("dec_in");
 
-        let mut om = self.linear(&source, "enc_out.l", Act::None)?;
+        let mut om = self.linear(&memory, "enc_out.l", Act::None)?;
         self.ln_inplace(&mut om, "enc_out.ln")?;
+        dump_tensor("om", &om);
         let ecls = self.linear(&om, "score_head", Act::None)?;
+        dump_tensor("ecls", &ecls);
         let idx = self.topk(&ecls.data);
         lap!("enc_out");
 
@@ -643,20 +690,27 @@ impl CpuNet {
         }
         let target = Tensor::from_vec(NQ, 1, DM, target);
         let eref0 = self.mlp3(&target, "ebbox")?;
+        dump_tensor("eref0", &eref0);
+        dump_tensor("anch", &Tensor::from_vec(NQ, 1, 10, anch.clone()));
         let mut refr = vec![0f32; NQ * 10];
         for i in 0..NQ * 10 {
             let v = eref0.data[i] + anch[i];
             refr[i] = 1.0 / (1.0 + (-v).exp());
         }
+        dump_tensor("ref0", &Tensor::from_vec(NQ, 1, 10, refr.clone()));
 
         // decoder
         let mut x = target;
+        dump_tensor("target", &x);
         for i in 0..6 {
             let dp = format!("dec{i}");
             let q0 = self.linear(&refr_tensor(&refr), "qpos.0", Act::Relu)?;
             let qpos = self.linear(&q0, "qpos.1", Act::None)?;
             let qk = Tensor::add(&x, &qpos);
             let sa = self.mha(&qk, &x, NQ, &format!("{dp}.sa"))?;
+            if i == 0 {
+                dump_tensor("sa0", &sa);
+            }
             let mut xx = Tensor::add(&x, &sa);
             self.ln_inplace(&mut xx, &format!("{dp}.ln1"))?;
             x = xx;
@@ -668,6 +722,9 @@ impl CpuNet {
             let rt = refr_tensor(&refr);
             let ca0 = unsafe { self.deform(&value, &offs, &aw, &rt) };
             let ca = self.linear(&ca0, &format!("{dp}.ca.op"), Act::None)?;
+            if i == 0 {
+                dump_tensor("ca00", &ca0);
+            }
             let mut x2 = Tensor::add(&x, &ca);
             self.ln_inplace(&mut x2, &format!("{dp}.ln2"))?;
             x = x2;
@@ -680,6 +737,7 @@ impl CpuNet {
 
             let delta = self.mlp3(&x, &format!("dbbox{i}"))?;
             ref_update(&mut refr, &delta.data);
+            dump_tensor(&format!("dec{i}"), &x);
         }
 
         lap!("decoder");
@@ -689,7 +747,7 @@ impl CpuNet {
         let oh = self.linear(&x, "ord5", Act::None)?;
         let q = self.linear(&oh, "gp.q", Act::None)?;
         let k = self.linear(&oh, "gp.k", Act::None)?;
-        let rel_raw = outer(&k.data, &q.data, 64);
+        let rel_raw = outer(&q.data, &k.data, 64);
         let mut raw = rel_raw.clone();
         for v in raw.iter_mut() {
             *v *= 0.125;
@@ -699,7 +757,7 @@ impl CpuNet {
         let roh = self.linear(&x, "roor5", Act::None)?;
         let rq = self.linear(&roh, "rgp.q", Act::None)?;
         let rk = self.linear(&roh, "rgp.k", Act::None)?;
-        let rr = outer(&rk.data, &rq.data, 64);
+        let rr = outer(&rq.data, &rk.data, 64);
         let mut roor = rr;
         for i in 0..NQ {
             for j in 0..NQ {
@@ -721,6 +779,8 @@ impl CpuNet {
         let warp = self.conv("dfm.6", &w2)?;
 
         lap!("warp");
+        dump_tensor("logits", &Tensor::from_vec(NQ, 1, NC, logits.data.clone()));
+        dump_tensor("warp", &warp);
         Ok(Outputs {
             logits: logits.data,
             boxes: refr,
@@ -751,6 +811,20 @@ unsafe fn dot32(a: *const f32, b: *const f32) -> f32 {
 
 fn p32_as_seq(t: &Tensor) -> Tensor {
     Tensor::from_vec(625, 1, DM, t.data.clone())
+}
+
+/// Write one NHWC tensor to `$PPDL_CPU_DUMP/<name>.bin` when dumping is on.
+fn dump_tensor(name: &str, t: &Tensor) {
+    let dir = match std::env::var("PPDL_CPU_DUMP") {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    std::fs::create_dir_all(&dir).ok();
+    let mut bytes = Vec::with_capacity(t.data.len() * 4);
+    for x in &t.data {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(std::path::Path::new(&dir).join(format!("{name}.bin")), bytes).ok();
 }
 
 fn refr_tensor(r: &[f32]) -> Tensor {

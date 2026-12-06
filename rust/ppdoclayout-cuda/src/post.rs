@@ -368,18 +368,6 @@ pub fn warp_params(raw: &[f32], centers: &[f32]) -> [f32; 5] {
 }
 
 pub fn run(net: &mut Net, out_dir: &Path, ori_h: usize, ori_w: usize, thr: f32, write_files: bool) -> Result<PostOut> {
-    let t0 = std::time::Instant::now();
-    let prof = std::env::var("PPDL_RS_POSTPROF").is_ok();
-    let mut laps: Vec<(&'static str, f64)> = Vec::new();
-    let mut last = std::time::Instant::now();
-    macro_rules! lap {
-        ($n:expr) => {
-            if prof {
-                laps.push(($n, last.elapsed().as_secs_f64() * 1000.0));
-                last = std::time::Instant::now();
-            }
-        };
-    }
     let o = net.last;
     let mut logits = vec![0.0f32; NQ * NC];
     let mut boxes = vec![0.0f32; NQ * 10];
@@ -397,6 +385,48 @@ pub fn run(net: &mut Net, out_dir: &Path, ori_h: usize, ori_w: usize, thr: f32, 
         net.eng.download_view(&v, &mut roor)?;
         let v = net.eng.arena_view(o.warp, warp.len())?;
         net.eng.download_view(&v, &mut warp)?;
+    }
+    run_data(
+        &logits,
+        &boxes,
+        &rel,
+        &roor,
+        &warp,
+        &net.warp_centers,
+        out_dir,
+        ori_h,
+        ori_w,
+        thr,
+        write_files,
+    )
+}
+
+/// Same post-processing as [`run`], on host buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn run_data(
+    logits: &[f32],
+    boxes: &[f32],
+    rel: &[f32],
+    roor: &[f32],
+    warp: &[f32],
+    centers: &[f32],
+    out_dir: &Path,
+    ori_h: usize,
+    ori_w: usize,
+    thr: f32,
+    write_files: bool,
+) -> Result<PostOut> {
+    let t0 = std::time::Instant::now();
+    let prof = std::env::var("PPDL_RS_POSTPROF").is_ok();
+    let mut laps: Vec<(&'static str, f64)> = Vec::new();
+    let mut last = std::time::Instant::now();
+    macro_rules! lap {
+        ($n:expr) => {
+            if prof {
+                laps.push(($n, last.elapsed().as_secs_f64() * 1000.0));
+                last = std::time::Instant::now();
+            }
+        };
     }
     lap!("download");
 
@@ -537,7 +567,7 @@ pub fn run(net: &mut Net, out_dir: &Path, ori_h: usize, ori_w: usize, thr: f32, 
         lap!("w:sel");
     }
 
-    let wp = warp_params(&warp, &net.warp_centers);
+    let wp = warp_params(warp, centers);
     lap!("warp");
     let mut wb = Vec::with_capacity(20);
     for v in wp {

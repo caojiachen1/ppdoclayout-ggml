@@ -145,8 +145,8 @@ impl Net {
         s("dec_in1", 1, 1, 0, 1);
         s("dec_in2", 1, 1, 0, 1);
         s("dfm.0", 3, 1, 1, 1);
-        s("dfm.2", 3, 1, 1, 2);
-        s("dfm.4", 3, 1, 1, 4);
+        s("dfm.2", 3, 1, 2, 2);
+        s("dfm.4", 3, 1, 4, 4);
         s("dfm.6", 1, 1, 0, 1);
 
         for (name, k, st, pad, dil) in &specs {
@@ -348,6 +348,23 @@ impl Net {
         }
     }
 
+    /// Download every tensor recorded by `rec` into `dir` as raw f32 files.
+    pub fn dump_all(&mut self, dir: &std::path::Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        for (name, off, [h, w, c]) in self.dumps.clone() {
+            let n = h * w * c;
+            let v = self.eng.arena_view(off, n)?;
+            let mut buf = vec![0f32; n];
+            self.eng.download_view(&v, &mut buf)?;
+            let mut bytes = Vec::with_capacity(n * 4);
+            for x in &buf {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            std::fs::write(dir.join(format!("{name}.bin")), bytes)?;
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ ops
 
     fn bias_act_ptr(&self, ptr: u64, rows: usize, c: usize, b: u64, act: i32) -> Result<()> {
@@ -525,8 +542,15 @@ impl Net {
 
     fn conv(&mut self, name: &str, x: usize, iw: usize, ih: usize, act: i32) -> Result<usize> {
         let w = self.cw(name)?;
-        let ow = (iw + 2 * w.pad - w.k * w.dil) / w.s + 1;
-        let oh = (ih + 2 * w.pad - w.k * w.dil) / w.s + 1;
+        let eff = (w.k - 1) * w.dil + 1;
+        let ow = (iw + 2 * w.pad - eff) / w.s + 1;
+        let oh = (ih + 2 * w.pad - eff) / w.s + 1;
+        if name.starts_with("dfm") && std::env::var("PPDL_RS_PROF").is_ok() {
+            eprintln!(
+                "[dfm] {name} k{} s{} pad{} dil{} : in {iw}x{ih} -> out {ow}x{oh} oc {}",
+                w.k, w.s, w.pad, w.dil, w.oc
+            );
+        }
         if w.dw {
             let out = self.a(ow * oh * w.oc);
             let n = ow * oh * w.oc;
@@ -555,7 +579,7 @@ impl Net {
         if w.k == 3 && w.s == 2 && w.pad == 1 && w.dil == 1 && w.ic >= 16 {
             return self.conv_s2_gemm(name, &w, x, iw, ih, act);
         }
-        if w.k == 3 && w.s == 1 && w.pad == 1 && w.dil > 1 && w.ic >= 16 {
+        if w.k == 3 && w.s == 1 && w.dil > 1 && w.ic >= 16 {
             return self.conv_im2col_d(name, &w, x, iw, ih, act);
         }
         let kn = self.direct_kernel(w.k, w.s, w.pad, w.dil, act)?;
@@ -884,9 +908,11 @@ impl Net {
                  self.p(om), self.p(idx), self.p(target), NQ as i32, DM as i32)?;
 
         let eref0 = self.mlp3(target, "ebbox", NQ)?;
+        self.rec("eref0", eref0, NQ, 1, 10);
         let anch = self.a(NQ * 10);
         klaunch!(self.eng, "k_gather", (NQ as u32, 1, 1), (32, 1, 1), 0,
                  self.anchor, self.p(idx), self.p(anch), NQ as i32, 10i32)?;
+        self.rec("anch", anch, NQ, 1, 10);
         let eref = self.add_out_ptr(eref0, self.p(anch), NQ * 10)?;
         let refr = eref;
         klaunch!(self.eng, "k_sigmoid", (((NQ * 10) / 256 + 1) as u32, 1, 1), (256, 1, 1), 0,
@@ -904,6 +930,7 @@ impl Net {
             let qpos = self.linear(q0, "qpos.1", NQ, ACT_NONE)?;
             let qk = self.add_out(x, qpos, NQ * DM)?;
             let sa = self.mha(qk, x, NQ, &format!("{dp}.sa"))?;
+            if i == 0 { self.rec("sa0", sa, NQ, 1, DM); }
             if i == 0 && self.stop.as_deref() == Some("d0sa") { return Ok(()); }
             let mut xx = self.add_out(x, sa, NQ * DM)?;
             self.ln_inplace(xx, NQ, &format!("{dp}.ln1"))?;
@@ -919,6 +946,7 @@ impl Net {
                      self.p(value), self.p(offs), self.p(aw), self.p(refr), self.p(ca0), NQ as i32)?;
             self.mark(&format!("{dp}.dfm"));
             let ca = self.linear(ca0, &format!("{dp}.ca.op"), NQ, ACT_NONE)?;
+            if i == 0 { self.rec("ca00", ca0, NQ, 1, DM); }
             if i == 0 && self.stop.as_deref() == Some("d0ca") { return Ok(()); }
             let mut x2 = self.add_out(x, ca, NQ * DM)?;
             self.ln_inplace(x2, NQ, &format!("{dp}.ln2"))?;
@@ -935,6 +963,7 @@ impl Net {
             klaunch!(self.eng, "k_ref_update", (((NQ * 10 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
                      self.p(refr), self.p(delta), (NQ * 10) as u64)?;
             let stag = format!("dec{i}");
+            self.rec(&stag, x, NQ, 1, DM);
             self.mark(&stag);
             if self.stop.as_deref() == Some(stag.as_str()) { return Ok(()); }
         }

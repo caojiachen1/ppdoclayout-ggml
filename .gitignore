@@ -1,7 +1,8 @@
 # build
 build-*/
-rust/ppdoclayout/target/
-Cargo.lock
+rust/*/target/
+# the legacy helper crate keeps its lock out of the repo; the CLI crate commits it
+rust/ppdoclayout/Cargo.lock
 
 # large model artifacts
 *.onnx
@@ -12,6 +13,8 @@ PP-DocLayoutV3_safetensors/
 # generated / debug artifacts
 dump_*/
 out_*/
+out*.bin
+warp*.bin
 ref/
 __pycache__/
 *.pyc

@@ -1,0 +1,27 @@
+[package]
+name = "ppdoclayout-cuda"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust CUDA inference engine for PP-DocLayout V3/V4"
+license = "MIT"
+
+[lib]
+name = "ppdoclayout_cuda"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "ppdl-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+cudarc = { version = "=0.19.10", features = ["driver", "nvrtc", "cublas", "cublaslt", "cuda-13020", "f16"] }
+half = "2"
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

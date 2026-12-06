@@ -18,6 +18,7 @@
 #include <functional>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -1694,6 +1695,14 @@ extern "C" PPDL_API ppdl_ctx * ppdl_init_ex(const char * model_path, int backend
     }
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     c->backends.push_back(cpu);
+    if (backend == PPDL_BACKEND_CPU) {
+        // ggml defaults to GGML_DEFAULT_N_THREADS (4); use physical cores unless told otherwise.
+        int nt = 0;
+        if (const char * s = getenv("PPDL_CPU_THREADS")) nt = atoi(s);
+        if (nt <= 0) nt = (int) std::max(1u, std::thread::hardware_concurrency());
+        ggml_backend_cpu_set_n_threads(cpu, nt);
+        fprintf(stderr, "ppdl: cpu threads %d\n", nt);
+    }
 
     if (!load_model(c->m, model_path, c->backends[0])) {
         fprintf(stderr, "ppdl: failed to load %s\n", model_path);
@@ -1795,6 +1804,15 @@ extern "C" PPDL_API int ppdl_infer_ex(ppdl_ctx * c, const float * image_chw,
         result->warp = nullptr;
         return 0;
     }
+    if (getenv("PPDL_STOP_AFTER_GRAPH")) { // isolate graph vs postprocess
+        result->dets = nullptr; result->num_dets = 0; result->masks = nullptr;
+        result->infer_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        result->graph_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        result->version = c->m.version; result->det_fields = c->det_fields;
+        result->warp = nullptr;
+        return 0;
+    }
 
     std::vector<float> logits((size_t) NQ * NC);
     ggml_backend_tensor_get(c->go.logits, logits.data(), 0, logits.size() * 4);
@@ -1878,13 +1896,17 @@ extern "C" PPDL_API int ppdl_dump_raw(ppdl_ctx * c, const char * pfx) {
 
 extern "C" PPDL_API void ppdl_free(ppdl_ctx * c) {
     if (!c) return;
-    if (c->sched) ggml_backend_sched_free(c->sched);
-    if (c->ctx0)  ggml_free(c->ctx0);
-    if (c->m.rbuf)  ggml_backend_buffer_free(c->m.rbuf);
-    if (c->m.ctx_r) ggml_free(c->m.ctx_r);
-    if (c->m.wbuf)  ggml_backend_buffer_free(c->m.wbuf);
-    if (c->m.gctx)  gguf_free(c->m.gctx);
-    if (c->m.ctx_w) ggml_free(c->m.ctx_w);
-    for (auto b : c->backends) ggml_backend_free(b);
+    const bool trace = getenv("PPDL_FREE_TRACE") != nullptr;
+#define FREE_STEP(n, expr) do { if (trace) fprintf(stderr, "[free] %s\n", n); expr; } while (0)
+    if (c->sched) FREE_STEP("sched", ggml_backend_sched_free(c->sched));
+    if (c->ctx0)  FREE_STEP("ctx0", ggml_free(c->ctx0));
+    if (c->m.rbuf)  FREE_STEP("rbuf", ggml_backend_buffer_free(c->m.rbuf));
+    if (c->m.ctx_r) FREE_STEP("ctx_r", ggml_free(c->m.ctx_r));
+    if (c->m.wbuf)  FREE_STEP("wbuf", ggml_backend_buffer_free(c->m.wbuf));
+    if (c->m.gctx)  FREE_STEP("gctx", gguf_free(c->m.gctx));
+    if (c->m.ctx_w) FREE_STEP("ctx_w", ggml_free(c->m.ctx_w));
+    for (auto b : c->backends) FREE_STEP("backend", ggml_backend_free(b));
+    if (trace) fprintf(stderr, "[free] delete\n");
     delete c;
+#undef FREE_STEP
 }

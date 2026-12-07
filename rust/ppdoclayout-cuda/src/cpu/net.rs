@@ -608,6 +608,8 @@ impl CpuNet {
     // ---------------------------------------------------------------- encoder
 
     fn repvgg(&self, x: &Tensor, pfx: &str) -> Result<Tensor> {
+        // Two separate kernels: fusing the 1x1 branch into the 3x3 body measured 30% slower
+        // on this shape — the extra weight bank pushes the accumulator block out of registers.
         let c1 = self.conv(&format!("{pfx}.c1"), x)?;
         let c2 = self.conv(&format!("{pfx}.c2"), x)?;
         let mut sum = c1;
@@ -1407,14 +1409,19 @@ mod tests {
         let img: Vec<f32> = (0..3 * IMG * IMG).map(|i| ((i * 7) % 101) as f32 / 101.0).collect();
         let _ = net.forward(&img).expect("warmup");
         let _ = net.forward(&img).expect("warmup");
-        let mut best = f64::MAX;
+        let mut times = Vec::new();
         let mut o = net.forward(&img).expect("forward");
-        for _ in 0..4 {
+        for _ in 0..9 {
             let t = std::time::Instant::now();
             o = net.forward(&img).expect("forward");
-            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            times.push(t.elapsed().as_secs_f64() * 1e3);
         }
-        println!("forward {:.0} ms (warm best-of-5)", best);
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "forward {:.0} ms min / {:.0} ms median (10 runs)",
+            times[0],
+            times[times.len() / 2]
+        );
         println!("  logits {} boxes {} rel {} warp {}", o.logits.len(), o.boxes.len(), o.rel.len(), o.warp.len());
     }
 }

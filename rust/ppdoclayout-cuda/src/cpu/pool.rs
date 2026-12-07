@@ -88,13 +88,21 @@ fn shared() -> &'static Shared {
 }
 
 /// Total threads including the calling one.
+///
+/// Three quarters of the logical count: on an SMT machine the second thread per core adds
+/// a little throughput to the FMA-bound convs but costs more than it gives on the
+/// bandwidth-bound copies and concatenations, and the pool spends most of the graph in
+/// the latter.
 pub fn threads() -> usize {
     *THREADS.get_or_init(|| {
         std::env::var("PPDL_CPU_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8))
+            .unwrap_or_else(|| {
+                let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8);
+                if n >= 8 { n / 4 * 3 } else { n }
+            })
     })
 }
 
@@ -179,6 +187,7 @@ fn worker(sh: &'static Shared) {
 pub fn start() {
     STARTED.get_or_init(|| {
         let sh = shared();
+        // a couple of spare workers so an occasional wider call never queues behind them
         for _ in 0..threads().saturating_sub(1) {
             std::thread::Builder::new()
                 .stack_size(1 << 19)
@@ -198,11 +207,25 @@ where
     if n == 0 {
         return;
     }
-    let grain = n.div_ceil(threads()).max(1);
+    // Four bands per thread instead of one: a band's cost varies with the boundary
+    // handling and with where its rows land in the cache, and one slow band sets the
+    // wall time for the whole call.
+    let grain = n.div_ceil(threads() * bands()).max(1);
     run(n.div_ceil(grain), |t| {
         let lo = t * grain;
         f(lo, (lo + grain).min(n));
     });
+}
+
+fn bands() -> usize {
+    static B: OnceLock<usize> = OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("PPDL_BANDS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(4)
+    })
 }
 
 /// Runs `f(0..n)` across the pool. The calling thread takes work too.

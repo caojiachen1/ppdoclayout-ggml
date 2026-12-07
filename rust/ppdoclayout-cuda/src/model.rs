@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::{CudaSlice, DevicePtr, PushKernelArg};
 
-use crate::gguf::Gguf;
+use crate::weights::Weights;
 use crate::gpu::{Engine, ACT_GELU, ACT_NONE, ACT_RELU, ACT_SILU};
 use crate::klaunch;
 
@@ -84,7 +84,7 @@ fn up_tensor(keep: &mut Vec<CudaSlice<f32>>, eng: &Engine, v: &[f32]) -> Result<
 
 impl Net {
     pub fn new(model_path: &std::path::Path, arena_floats: usize) -> Result<Self> {
-        let g = Gguf::open(model_path)?;
+        let g = Weights::open(model_path)?;
         if g.version != 4 {
             bail!("native engine currently supports V4 only (gguf says v{})", g.version);
         }

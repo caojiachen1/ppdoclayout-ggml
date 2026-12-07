@@ -1,5 +1,5 @@
 pub mod cpu;
-pub mod gguf;
+pub mod weights;
 pub mod gpu;
 pub mod model;
 pub mod post;

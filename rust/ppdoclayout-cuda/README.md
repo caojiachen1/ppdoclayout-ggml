@@ -37,9 +37,37 @@ Useful flags: `--stages` (per-stage timing), `--opbench` (single-op timing),
 `--gemmtest` (cuBLAS ceilings), `--enq`. Env: `PPDL_RS_TF32=0..4`, `PPDL_RS_PROF=1`,
 `PPDL_RS_DUMP=1`, `PPDL_RS_E2E=1`, `PPDL_RS_POSTPROF=1`.
 
+## Weight formats
+
+`src/weights.rs` reads three container types into one tensor table, so the
+kernels never see where the bytes came from. Inference is identical because
+every layer is repacked into the same bank from the same f32 values.
+
+| file | how it is read | tensor parity | output parity |
+| --- | --- | --- | --- |
+| `.gguf` | mmap, BN already folded by `scripts/convert_v4.py` | reference | reference |
+| `.safetensors` | mmap + header decode, names mapped by the converter's rename table, BN folded at load in f64 | 522/522 bit-identical | `rel_l2 = 0` on all five outputs |
+| `.onnx` | rejected, see below | — | — |
+
+Loading the official safetensors costs ~60 ms more than the GGUF (149 ms vs
+89 ms for the full engine load including repacking) because every tensor is
+materialised into an arena instead of being read lazily from the mapping. The
+first inference after load is the same speed; measured forward time is
+unchanged.
+
+`.onnx` is not a weight container here. The official export is a Paddle deploy
+graph: 6759 nodes, zero initializers (all weights live in unnamed `Constant`
+nodes named after Paddle's counters), 122 `MatMul` of which 12 are 1x1
+convolutions, 98 `BatchNormalization` nodes that are not folded, and six
+post-processed outputs. 102 of its 114 convolutions match the checkpoint
+bit-for-bit, but the remaining 12 carry weights that match no checkpoint tensor
+and no linear combination of them, so they cannot be placed in the engine's
+layers. Run `scripts/convert_v4.py` once and load the GGUF instead.
+
 ## Layout
 
-- `gguf.rs` — minimal GGUF reader (mmap, F32 tensors, `s2r` kv)
+- `weights.rs` — format-independent tensor table: GGUF, safetensors (rename +
+  batch-norm folding), ONNX detection
 - `gpu.rs` — context/stream/cuBLAS, NVRTC kernel registry (sm_120), arena, GEMM helpers,
   CUDA graph capture/replay
 - `kernels.cu` — kernels: attention (tiled flash), im2col (stride-2 / dilated), depthwise,

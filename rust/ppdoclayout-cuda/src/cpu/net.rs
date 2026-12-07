@@ -13,7 +13,7 @@ use std::arch::x86_64::{_mm512_add_ps, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_
 use crate::cpu::conv::{Act, PackedConv};
 use crate::cpu::dw::PackedDw;
 use crate::cpu::tensor::Tensor;
-use crate::gguf::Gguf;
+use crate::weights::Weights;
 
 pub const IMG: usize = 800;
 pub const DM: usize = 256;
@@ -224,7 +224,7 @@ impl CpuNet {
             "[ppdl] warning: built without AVX-512; the CPU executor will be ~25x slower. \
              Build with RUSTFLAGS=\"-C target-cpu=native\"."
         );
-        let g = Gguf::open(path)?;
+        let g = Weights::open(path)?;
         if g.version != 4 {
             bail!("CPU engine supports V4 only (gguf says v{})", g.version);
         }
@@ -1508,7 +1508,7 @@ mod tests {
         if std::env::var_os("PPDL_CPU_NAMES").is_none() {
             return;
         }
-        let g = Gguf::open(Path::new(r"models\PP-DocLayoutV4-f32.gguf")).unwrap();
+        let g = Weights::open(Path::new(r"models\PP-DocLayoutV4-f32.gguf")).unwrap();
         for t in &g.tensors {
             if t.name.contains("st2.b0.l0") || t.name.starts_with("dfm") {
                 println!("{} {:?}", t.name, t.dims);

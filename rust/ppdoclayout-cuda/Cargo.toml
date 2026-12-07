@@ -19,4 +19,5 @@ anyhow = "1"
 cudarc = { version = "=0.19.10", features = ["driver", "nvrtc", "cublas", "cublaslt", "cuda-13020", "f16"] }
 half = "2"
 memmap2 = "0.9"
+regex = "1"
 

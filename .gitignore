@@ -34,6 +34,9 @@ Thumbs.db
 .DS_Store
 
 # local benchmark/oracle harness: kept on disk, not part of the repo
+rust/convbench/
+rust/ppdoclayout-cuda/benchbin/
+rust/ppdoclayout-cuda/out/
 bench/
 bench/inputs/
 bench/oracle/

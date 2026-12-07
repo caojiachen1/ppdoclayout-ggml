@@ -24,6 +24,103 @@ const NHEAD: usize = 8;
 const HDIM: usize = 32;
 const LN_EPS: f32 = 1e-5;
 
+// ---------------------------------------------------------------- conv statistics
+//
+// Printing one line per conv from inside the timed region distorts the numbers badly
+// (a redirected stderr write costs milliseconds here), so timings are accumulated and
+// reported once at the end of a forward pass.
+
+macro_rules! prof {
+    ($($arg:tt)*) => {
+        prof_push(format!($($arg)*))
+    };
+}
+
+static PROF_BUF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn prof_push(s: String) {
+    let mut g = match PROF_BUF.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    g.push_str(&s);
+    g.push('\n');
+}
+
+pub fn prof_flush() {
+    let s = {
+        let mut g = match PROF_BUF.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        std::mem::take(&mut *g)
+    };
+    if !s.is_empty() {
+        eprint!("{s}");
+    }
+}
+
+static CONV_STATS: std::sync::Mutex<Option<HashMap<String, ConvStat>>> = std::sync::Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct ConvStat {
+    ns: u64,
+    calls: u32,
+    shape: (usize, usize, usize, usize, usize, usize),
+}
+
+fn conv_stat(name: &str, i: (usize, usize, usize), o: (usize, usize, usize), ns: u64) {
+    let mut g = match CONV_STATS.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let m = g.get_or_insert_with(HashMap::new);
+    let e = m.entry(name.to_string()).or_insert(ConvStat {
+        ns: 0,
+        calls: 0,
+        shape: (i.0, i.1, i.2, o.0, o.1, o.2),
+    });
+    e.ns += ns;
+    e.calls += 1;
+}
+
+pub fn conv_ns() -> u64 {
+    let g = match CONV_STATS.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    g.as_ref().map_or(0, |m| m.values().map(|s| s.ns).sum())
+}
+
+pub fn conv_report() {    let m = {
+        let mut g = match CONV_STATS.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.take()
+    };
+    let Some(m) = m else { return };
+    let mut v: Vec<(&String, ConvStat)> = m.iter().map(|(k, s)| (k, *s)).collect();
+    v.sort_by(|a, b| b.1.ns.cmp(&a.1.ns));
+    let total: u64 = v.iter().map(|(_, s)| s.ns).sum();
+    prof!("[conv] {} layers  {:.1} ms total", v.len(), total as f64 / 1e6);
+    for (name, s) in v.iter().take(28) {
+        let (ih, iw, ic, oh, ow, oc) = s.shape;
+        prof!(
+            "  {:<22} {:>3}x{:<3}x{:<4} -> {:>3}x{:<3}x{:<4} {:>4}x {:7.2} ms",
+            name,
+            ih,
+            iw,
+            ic,
+            oh,
+            ow,
+            oc,
+            s.calls,
+            s.ns as f64 / 1e6
+        );
+    }
+}
+
 pub struct Backbone {
     pub st1: Tensor,
     pub st2: Tensor,
@@ -261,34 +358,34 @@ impl CpuNet {
     }
 
     fn threads(&self) -> usize {
-        std::env::var("PPDL_CPU_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8))
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("PPDL_CPU_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8))
+        })
     }
 
     fn prof(&self) -> bool {
-        std::env::var_os("PPDL_CPU_PROF").is_some()
+        static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *P.get_or_init(|| std::env::var_os("PPDL_CPU_PROF").is_some())
     }
 
     // ---------------------------------------------------------------- primitives
 
     fn conv(&self, name: &str, x: &Tensor) -> Result<Tensor> {
+        if !self.prof() {
+            return self.conv_inner(name, x);
+        }
         let t = std::time::Instant::now();
         let out = self.conv_inner(name, x)?;
-        if self.prof() {
-            eprintln!(
-                "{:<24} {:>4}x{:<4}x{:<4} -> {:>4}x{:<4}x{:<4}  {:7.2} ms",
-                name,
-                x.h,
-                x.w,
-                x.c,
-                out.h,
-                out.w,
-                out.c,
-                t.elapsed().as_secs_f64() * 1e3
-            );
-        }
+        conv_stat(
+            name,
+            (x.h, x.w, x.c),
+            (out.h, out.w, out.c),
+            t.elapsed().as_nanos() as u64,
+        );
         Ok(out)
     }
 
@@ -316,7 +413,53 @@ impl CpuNet {
         Ok(Tensor { h: oh, w: ow, c: pc.oc, data: out })
     }
 
+    fn is_1x1(&self, name: &str) -> bool {
+        self.convs
+            .get(name)
+            .is_some_and(|c| c.k == 1 && c.stride == 1 && c.pad == 0)
+    }
+
+    /// A 1x1 conv over several channel ranges that are never concatenated on the heap.
+    fn conv_parts(&self, parts: &[&Tensor], name: &str) -> Result<Tensor> {
+        let pc = self
+            .convs
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("missing conv {name}"))?;
+        if !self.is_1x1(name) {
+            let joined = Tensor::concat(parts);
+            return self.conv(name, &joined);
+        }
+        let (h, w) = (parts[0].h, parts[0].w);
+        let total: usize = parts.iter().map(|t| t.c).sum();
+        if total != pc.ic {
+            bail!("{name}: parts hold {total} channels, weights expect {}", pc.ic);
+        }
+        let list: Vec<(&[f32], usize)> = parts.iter().map(|t| (&t.data[..], t.c)).collect();
+        let mut out = uninit_vec(h * w * pc.oc);
+        let t = if self.prof() { Some(std::time::Instant::now()) } else { None };
+        pc.forward_parts(&list, h, w, &mut out);
+        if let Some(t) = t {
+            conv_stat(name, (h, w, total), (h, w, pc.oc), t.elapsed().as_nanos() as u64);
+        }
+        Ok(Tensor { h, w, c: pc.oc, data: out })
+    }
+
     fn linear(&self, x: &Tensor, name: &str, act: Act) -> Result<Tensor> {
+        if !self.prof() {
+            return self.linear_inner(x, name, act);
+        }
+        let t = std::time::Instant::now();
+        let out = self.linear_inner(x, name, act)?;
+        conv_stat(
+            name,
+            (x.h, x.w, x.c),
+            (out.h, out.w, out.c),
+            t.elapsed().as_nanos() as u64,
+        );
+        Ok(out)
+    }
+
+    fn linear_inner(&self, x: &Tensor, name: &str, act: Act) -> Result<Tensor> {
         let (w, b, oc) = self
             .lins
             .get(name)
@@ -356,25 +499,50 @@ impl CpuNet {
     // ---------------------------------------------------------------- backbone
 
     pub fn backbone(&self, img_chw: &[f32]) -> Result<Backbone> {
+        let prof = self.prof();
+        let mut t = std::time::Instant::now();
+        let mut c0 = conv_ns();
+        macro_rules! bb {
+            ($tag:expr) => {
+                if prof {
+                    let c = conv_ns();
+                    prof!(
+                        "[b] {:<10} {:7.1} ms   conv {:6.1}  other {:6.1}",
+                        $tag,
+                        t.elapsed().as_secs_f64() * 1e3,
+                        (c - c0) as f64 / 1e6,
+                        (t.elapsed().as_nanos() as u64 - (c - c0)) as f64 / 1e6
+                    );
+                    t = std::time::Instant::now();
+                    c0 = c;
+                }
+            };
+        }
         let img = Tensor::from_chw(img_chw, IMG, IMG, 3);
+        bb!("from_chw");
 
         let stem1 = self.conv("stem1", &img)?;
         dump_tensor("stem1", &stem1);
         let s1p = pad_rb(&stem1);
+        bb!("stem1");
         let a2a = self.conv("stem2a", &s1p)?;
         let a2ap = pad_rb(&a2a);
         let a2b = self.conv("stem2b", &a2ap)?;
         let pl = pool2_s1(&s1p);
         let s1c = Tensor::concat(&[&pl, &a2b]);
+        bb!("stem2");
         let s3 = self.conv("stem3", &s1c)?;
         let x0 = self.conv("stem4", &s3)?;
         dump_tensor("stem4", &x0);
+        bb!("stem3+4");
 
         let st0 = self.hg_block(&x0, "st0.b0", false)?;
         dump_tensor("st0", &st0);
+        bb!("st0");
         let ds1 = self.conv("st1.ds", &st0)?;
         let st1 = self.hg_block(&ds1, "st1.b0", false)?;
         dump_tensor("st1", &st1);
+        bb!("st1");
 
         let ds2 = self.conv("st2.ds", &st1)?;
         let b0 = self.hg_block(&ds2, "st2.b0", true)?;
@@ -385,34 +553,56 @@ impl CpuNet {
         let mut st2b = st2;
         st2b.add_inplace(&b2);
         dump_tensor("st2", &st2b);
+        bb!("st2");
 
         let ds3 = self.conv("st3.ds", &st2b)?;
         let st3 = self.hg_block(&ds3, "st3.b0", true)?;
         dump_tensor("st3", &st3);
+        bb!("st3");
         Ok(Backbone { st1, st2: st2b, st3, stem4: x0, st0 })
     }
 
     fn hg_block(&self, x: &Tensor, pfx: &str, light: bool) -> Result<Tensor> {
+        let prof = self.prof();
+        let mut t = std::time::Instant::now();
+        macro_rules! hb {
+            ($tag:expr) => {
+                if prof {
+                    prof!("[h] {pfx:<10} {:<8} {:6.1} ms", $tag, t.elapsed().as_secs_f64() * 1e3);
+                    t = std::time::Instant::now();
+                }
+            };
+        }
         let mut parts: Vec<Tensor> = Vec::with_capacity(7);
-        let mut cur = x.clone();
-        parts.push(cur.clone());
-        for i in 0..6 {
-            let next = if light {
-                let a = self.conv(&format!("{pfx}.l{i}.c1"), &cur)?;
+        parts.push(x.clone());
+        let mut cur = if light {
+            let a = self.conv(&format!("{pfx}.l0.c1"), x)?;
+            self.conv(&format!("{pfx}.l0.c2"), &a)?
+        } else {
+            self.conv(&format!("{pfx}.l0"), x)?
+        };
+        for i in 1..6 {
+            let it = std::time::Instant::now();
+            parts.push(cur);
+            let inp = parts.last().unwrap();
+            cur = if light {
+                let a = self.conv(&format!("{pfx}.l{i}.c1"), inp)?;
                 self.conv(&format!("{pfx}.l{i}.c2"), &a)?
             } else {
-                self.conv(&format!("{pfx}.l{i}"), &cur)?
+                self.conv(&format!("{pfx}.l{i}"), inp)?
             };
-            if i > 0 {
-                parts.push(cur);
+            if prof {
+                prof!("[i] {pfx:<10} l{i} {:6.2} ms", it.elapsed().as_secs_f64() * 1e3);
             }
-            cur = next;
         }
         parts.push(cur);
+        hb!("layers");
         let refs: Vec<&Tensor> = parts.iter().collect();
-        let joined = Tensor::concat(&refs);
-        let agg = self.conv(&format!("{pfx}.agg0"), &joined)?;
-        self.conv(&format!("{pfx}.agg1"), &agg)
+        let agg = self.conv_parts(&refs, &format!("{pfx}.agg0"))?;
+        hb!("agg0");
+        let out = self.conv(&format!("{pfx}.agg1"), &agg);
+        hb!("agg1");
+        out
     }
 
     // ---------------------------------------------------------------- encoder
@@ -427,12 +617,23 @@ impl CpuNet {
     }
 
     fn csp(&self, parts: &[&Tensor], pfx: &str) -> Result<Tensor> {
-        let joined = Tensor::concat(parts);
-        let mut cur = self.conv(&format!("{pfx}.c1"), &joined)?;
+        // both taps are 1x1 in every HGNet variant here, so the joined map never exists
+        let joined = if self.is_1x1(&format!("{pfx}.c1")) && self.is_1x1(&format!("{pfx}.c2")) {
+            None
+        } else {
+            Some(Tensor::concat(parts))
+        };
+        let mut cur = match &joined {
+            None => self.conv_parts(parts, &format!("{pfx}.c1"))?,
+            Some(j) => self.conv(&format!("{pfx}.c1"), j)?,
+        };
         for i in 0..3 {
             cur = self.repvgg(&cur, &format!("{pfx}.bn{i}"))?;
         }
-        let b = self.conv(&format!("{pfx}.c2"), &joined)?;
+        let b = match &joined {
+            None => self.conv_parts(parts, &format!("{pfx}.c2"))?,
+            Some(j) => self.conv(&format!("{pfx}.c2"), j)?,
+        };
         let mut out = cur;
         out.add_inplace(&b);
         Ok(out)
@@ -448,59 +649,85 @@ impl CpuNet {
 
     fn attn(&self, q: &Tensor, k: &Tensor, v: &Tensor, t: usize) -> Tensor {
         let scale = 1.0f32 / (HDIM as f32).sqrt();
-        let mut out = vec![0f32; t * DM];
+        let mut out = uninit_vec(t * DM);
         let addr = out.as_mut_ptr() as usize;
-        let (qp, kp, vp) = (
-            q.data.as_ptr() as usize,
-            k.data.as_ptr() as usize,
-            v.data.as_ptr() as usize,
-        );
         let nk = k.data.len() / DM;
+        // Head-major packing. In the token-major layout one head's key row is 32 floats
+        // out of a 256-float stride, so every score reads a fresh cache line and the whole
+        // key matrix is re-streamed once per query. Packed, one head's keys are 38 KB at
+        // 300 tokens and stay resident for the entire score map.
+        let pk = pack_heads(&k.data, nk);
+        let pv = pack_heads(&v.data, nk);
+        let pq = pack_heads(&q.data, t);
+        let (qip, kip, vip) = (
+            pq.as_ptr() as usize,
+            pk.as_ptr() as usize,
+            pv.as_ptr() as usize,
+        );
         // Keys beyond a few thousand are the cross-attention case (13125
         // tokens); split those over query blocks so all cores stay busy.
         let nblk = if nk >= 4096 { 2 } else { 1 };
         let per = t.div_ceil(nblk);
-        std::thread::scope(|s| {
-            for hh in 0..NHEAD {
-                for bi in 0..nblk {
-                    s.spawn(move || unsafe {
-                        let o = std::slice::from_raw_parts_mut(addr as *mut f32, t * DM);
-                        let (qp, kp, vp) = (qp as *const f32, kp as *const f32, vp as *const f32);
-                        let mut sc = vec![0f32; nk];
-                        let off = hh * HDIM;
-                        let i0 = bi * per;
-                        let i1 = (i0 + per).min(t);
-                        for i in i0..i1 {
-                            let qv = qp.add(i * DM + off);
-                            let mut mx = f32::NEG_INFINITY;
-                            for (j, sj) in sc.iter_mut().enumerate() {
-                                let d = dot32(qv, kp.add(j * DM + off)) * scale;
-                                *sj = d;
-                                if d > mx {
-                                    mx = d;
-                                }
-                            }
-                            let mut sum = 0f32;
-                            for sj in sc.iter_mut() {
-                                let e = (*sj - mx).exp();
-                                *sj = e;
-                                sum += e;
-                            }
-                            let inv = 1.0 / sum;
-                            let dst = o.as_mut_ptr().add(i * DM + off);
-                            let mut acc0 = _mm512_setzero_ps();
-                            let mut acc1 = _mm512_setzero_ps();
-                            for (j, sj) in sc.iter().enumerate() {
-                                let w = _mm512_set1_ps(*sj * inv);
-                                let vv = vp.add(j * DM + off);
-                                acc0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vv), acc0);
-                                acc1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vv.add(16)), acc1);
-                            }
-                            _mm512_storeu_ps(dst, acc0);
-                            _mm512_storeu_ps(dst.add(16), acc1);
-                        }
-                    });
+        super::pool::run(NHEAD * nblk, |task| unsafe {
+            let hh = task / nblk;
+            let bi = task % nblk;
+            let o = std::slice::from_raw_parts_mut(addr as *mut f32, t * DM);
+            let (qp, kp, vp) = (
+                (qip as *const f32).add(hh * t * HDIM),
+                (kip as *const f32).add(hh * nk * HDIM),
+                (vip as *const f32).add(hh * nk * HDIM),
+            );
+            let mut sc = vec![0f32; nk];
+            let off = hh * HDIM;
+            let i0 = bi * per;
+            let i1 = (i0 + per).min(t);
+            for i in i0..i1 {
+                let qv = qp.add(i * HDIM);
+                let mut mx = f32::NEG_INFINITY;
+                // four independent dependency chains so the horizontal reductions of
+                // consecutive keys overlap instead of serialising
+                let mut j = 0usize;
+                while j + 4 <= nk {
+                    let d0 = dot32(qv, kp.add((j) * HDIM)) * scale;
+                    let d1 = dot32(qv, kp.add((j + 1) * HDIM)) * scale;
+                    let d2 = dot32(qv, kp.add((j + 2) * HDIM)) * scale;
+                    let d3 = dot32(qv, kp.add((j + 3) * HDIM)) * scale;
+                    sc[j] = d0;
+                    sc[j + 1] = d1;
+                    sc[j + 2] = d2;
+                    sc[j + 3] = d3;
+                    let m4 = d0.max(d1).max(d2).max(d3);
+                    if m4 > mx {
+                        mx = m4;
+                    }
+                    j += 4;
                 }
+                while j < nk {
+                    let d = dot32(qv, kp.add(j * HDIM)) * scale;
+                    sc[j] = d;
+                    if d > mx {
+                        mx = d;
+                    }
+                    j += 1;
+                }
+                let mut sum = 0f32;
+                for sj in sc.iter_mut() {
+                    let e = (*sj - mx).exp();
+                    *sj = e;
+                    sum += e;
+                }
+                let inv = 1.0 / sum;
+                let dst = o.as_mut_ptr().add(i * DM + off);
+                let mut acc0 = _mm512_setzero_ps();
+                let mut acc1 = _mm512_setzero_ps();
+                for (j, sj) in sc.iter().enumerate() {
+                    let w = _mm512_set1_ps(*sj * inv);
+                    let vv = vp.add(j * HDIM);
+                    acc0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vv), acc0);
+                    acc1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vv.add(16)), acc1);
+                }
+                _mm512_storeu_ps(dst, acc0);
+                _mm512_storeu_ps(dst.add(16), acc1);
             }
         });
         Tensor::from_vec(t, 1, DM, out)
@@ -517,7 +744,10 @@ impl CpuNet {
             let d = rq[base + 6] - 0.5;
             a.max(b).max(c).max(d) - a.min(b).min(c).min(d)
         };
-        for q in 0..NQ {
+        let op = out.as_mut_ptr() as usize;
+        super::pool::run_chunked(NQ, |q0, q1| unsafe {
+            let out = std::slice::from_raw_parts_mut(op as *mut f32, NQ * DM);
+            for q in q0..q1 {
             let rq = &r.data[q * 10..q * 10 + 10];
             let (cx, cy) = (rq[0], rq[1]);
             let w = quad(rq, 2);
@@ -572,7 +802,8 @@ impl CpuNet {
                 _mm512_storeu_ps(dst, a0);
                 _mm512_storeu_ps(dst.add(16), a1);
             }
-        }
+            }
+        });
         Tensor::from_vec(NQ, 1, DM, out)
     }
 
@@ -592,11 +823,20 @@ impl CpuNet {
     pub fn forward(&self, img_chw: &[f32]) -> Result<Outputs> {
         let prof = self.prof();
         let mut lap = std::time::Instant::now();
+        let mut conv_lap = conv_ns();
         macro_rules! lap {
             ($tag:expr) => {
                 if prof {
-                    eprintln!("[t] {:<14} {:7.1} ms", $tag, lap.elapsed().as_secs_f64() * 1e3);
+                    let c = conv_ns();
+                    prof!(
+                        "[t] {:<14} {:7.1} ms   conv {:6.1}  other {:6.1}",
+                        $tag,
+                        lap.elapsed().as_secs_f64() * 1e3,
+                        (c - conv_lap) as f64 / 1e6,
+                        (lap.elapsed().as_nanos() as u64 - (c - conv_lap)) as f64 / 1e6
+                    );
                     lap = std::time::Instant::now();
+                    conv_lap = c;
                 }
             };
         }
@@ -635,21 +875,27 @@ impl CpuNet {
         let lat0 = self.conv("lat0", &p32)?;
         dump_tensor("lat0", &lat0);
         let up0 = lat0.upsample2();
+        lap!("  lat0+up");
         let f16 = self.csp(&[&up0, &p16], "fpn0")?;
         dump_tensor("f16", &f16);
+        lap!("  fpn0");
         let lat1 = self.conv("lat1", &f16)?;
         dump_tensor("lat1", &lat1);
         let up1 = lat1.upsample2();
+        lap!("  lat1+up");
         let f8 = self.csp(&[&up1, &p8], "fpn1")?;
         dump_tensor("f8", &f8);
+        lap!("  fpn1");
 
         let d16 = self.conv("pand0", &f8)?;
         dump_tensor("d16", &d16);
         let n16 = self.csp(&[&d16, &lat1], "pan0")?;
         dump_tensor("n16", &n16);
+        lap!("  pan0");
         let d32 = self.conv("pand1", &n16)?;
         let n32 = self.csp(&[&d32, &lat0], "pan1")?;
         dump_tensor("n32", &n32);
+        lap!("  pan1");
         lap!("fpn_pan");
 
         // decoder input sequence
@@ -702,12 +948,24 @@ impl CpuNet {
         // decoder
         let mut x = target;
         dump_tensor("target", &x);
+        let mut acc = [0f64; 9];
+        let mut tm = std::time::Instant::now();
+        macro_rules! mark {
+            ($i:expr) => {
+                if prof {
+                    acc[$i] += tm.elapsed().as_secs_f64() * 1e3;
+                    tm = std::time::Instant::now();
+                }
+            };
+        }
         for i in 0..6 {
             let dp = format!("dec{i}");
             let q0 = self.linear(&refr_tensor(&refr), "qpos.0", Act::Relu)?;
             let qpos = self.linear(&q0, "qpos.1", Act::None)?;
             let qk = Tensor::add(&x, &qpos);
+            mark!(0);
             let sa = self.mha(&qk, &x, NQ, &format!("{dp}.sa"))?;
+            mark!(1);
             if i == 0 {
                 dump_tensor("sa0", &sa);
             }
@@ -717,11 +975,15 @@ impl CpuNet {
 
             let z = Tensor::add(&x, &qpos);
             let value = self.linear(&source, &format!("{dp}.ca.vp"), Act::None)?;
+            mark!(2);
             let offs = self.linear(&z, &format!("{dp}.ca.so"), Act::None)?;
             let aw = self.linear(&z, &format!("{dp}.ca.aw"), Act::None)?;
             let rt = refr_tensor(&refr);
+            mark!(3);
             let ca0 = unsafe { self.deform(&value, &offs, &aw, &rt) };
+            mark!(4);
             let ca = self.linear(&ca0, &format!("{dp}.ca.op"), Act::None)?;
+            mark!(5);
             if i == 0 {
                 dump_tensor("ca00", &ca0);
             }
@@ -731,13 +993,21 @@ impl CpuNet {
 
             let f1 = self.linear(&x, &format!("{dp}.fc1"), Act::Relu)?;
             let f2 = self.linear(&f1, &format!("{dp}.fc2"), Act::None)?;
+            mark!(6);
             let mut x3 = Tensor::add(&x, &f2);
             self.ln_inplace(&mut x3, &format!("{dp}.ln3"))?;
             x = x3;
 
             let delta = self.mlp3(&x, &format!("dbbox{i}"))?;
             ref_update(&mut refr, &delta.data);
+            mark!(7);
             dump_tensor(&format!("dec{i}"), &x);
+        }
+        if prof {
+            let names = ["qpos", "sa", "ca.vp", "ca.so/aw", "deform", "ca.op", "ffn", "dbbox"];
+            for (n, v) in names.iter().zip(acc.iter()) {
+                prof!("[d] {n:<10} {v:7.1} ms");
+            }
         }
 
         lap!("decoder");
@@ -779,8 +1049,30 @@ impl CpuNet {
         let warp = self.conv("dfm.6", &w2)?;
 
         lap!("warp");
+        if super::pool::prof_on() {
+            let calls = super::pool::PROF_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+            let ns = super::pool::PROF_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let max = super::pool::PROF_MAX.load(std::sync::atomic::Ordering::Relaxed);
+            let wait = super::pool::PROF_WAIT.load(std::sync::atomic::Ordering::Relaxed);
+            prof!(
+                "[p] {} calls  {:.1} ms total  {:.2} ms avg  {:.2} ms max  {:.1} ms waiting",
+                calls,
+                ns as f64 / 1e6,
+                ns as f64 / 1e6 / calls.max(1) as f64,
+                max as f64 / 1e6,
+                wait as f64 / 1e6
+            );
+            super::pool::PROF_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+            super::pool::PROF_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+            super::pool::PROF_MAX.store(0, std::sync::atomic::Ordering::Relaxed);
+            super::pool::PROF_WAIT.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         dump_tensor("logits", &Tensor::from_vec(NQ, 1, NC, logits.data.clone()));
         dump_tensor("warp", &warp);
+        if self.prof() {
+            conv_report();
+            prof_flush();
+        }
         Ok(Outputs {
             logits: logits.data,
             boxes: refr,
@@ -802,11 +1094,16 @@ fn uninit_vec(n: usize) -> Vec<f32> {
 /// Dot product of two 32-wide head vectors, one 512-bit lane pair at a time.
 #[inline(always)]
 unsafe fn dot32(a: *const f32, b: *const f32) -> f32 {
+    use std::arch::x86_64::*;
     let x = _mm512_mul_ps(_mm512_loadu_ps(a), _mm512_loadu_ps(b));
     let y = _mm512_mul_ps(_mm512_loadu_ps(a.add(16)), _mm512_loadu_ps(b.add(16)));
-    let mut s = [0f32; 16];
-    _mm512_storeu_ps(s.as_mut_ptr(), _mm512_add_ps(x, y));
-    s.iter().sum()
+    // tree reduction; the previous store-then-scalar-sum serialised 16 dependent adds and
+    // a store-forwarding stall into every single dot of every attention map
+    let v = _mm512_add_ps(x, y);
+    let h = _mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps(v, 1));
+    let q = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+    let q = _mm_hadd_ps(q, q);
+    _mm_cvtss_f32(_mm_hadd_ps(q, q))
 }
 
 fn p32_as_seq(t: &Tensor) -> Tensor {
@@ -831,6 +1128,25 @@ fn refr_tensor(r: &[f32]) -> Tensor {
     Tensor::from_vec(NQ, 1, 10, r.to_vec())
 }
 
+/// `[seq][NHEAD*HDIM]` -> `[head][seq][HDIM]`, in parallel over the sequence.
+fn pack_heads(data: &[f32], seq: usize) -> Vec<f32> {
+    let mut out = vec![0f32; NHEAD * seq * HDIM];
+    let sp = data.as_ptr() as usize;
+    let op = out.as_mut_ptr() as usize;
+    super::pool::run_chunked(seq, |s0, s1| unsafe {
+        let s = std::slice::from_raw_parts(sp as *const f32, seq * DM);
+        let d = std::slice::from_raw_parts_mut(op as *mut f32, NHEAD * seq * HDIM);
+        for i in s0..s1 {
+            for h in 0..NHEAD {
+                let src = &s[i * DM + h * HDIM..i * DM + h * HDIM + HDIM];
+                d[h * seq * HDIM + i * HDIM..h * seq * HDIM + i * HDIM + HDIM]
+                    .copy_from_slice(src);
+            }
+        }
+    });
+    out
+}
+
 fn ref_update(reference: &mut [f32], delta: &[f32]) {
     for (r, d) in reference.iter_mut().zip(delta) {
         let x = r.clamp(1e-6, 1.0 - 1e-6);
@@ -841,82 +1157,138 @@ fn ref_update(reference: &mut [f32], delta: &[f32]) {
 
 fn outer(a: &[f32], b: &[f32], k: usize) -> Vec<f32> {
     let mut out = vec![0f32; NQ * NQ];
-    for i in 0..NQ {
-        for j in 0..NQ {
-            let mut acc = 0f32;
-            for d in 0..k {
-                acc += a[i * k + d] * b[j * k + d];
+    let addr = out.as_mut_ptr() as usize;
+    let (ap, bp) = (a.as_ptr() as usize, b.as_ptr() as usize);
+    super::pool::run_chunked(NQ, |i0, i1| unsafe {
+        let o = std::slice::from_raw_parts_mut(addr as *mut f32, NQ * NQ);
+        let (a, b) = (
+            std::slice::from_raw_parts(ap as *const f32, NQ * k),
+            std::slice::from_raw_parts(bp as *const f32, NQ * k),
+        );
+        for i in i0..i1 {
+            let ai = &a[i * k..i * k + k];
+            for j in 0..NQ {
+                let bj = &b[j * k..j * k + k];
+                let mut acc = 0f32;
+                for d in 0..k {
+                    acc += ai[d] * bj[d];
+                }
+                o[i * NQ + j] = acc;
             }
-            out[i * NQ + j] = acc;
         }
-    }
+    });
     out
 }
 
 fn sub_transpose(m: &[f32]) -> Vec<f32> {
     let mut out = vec![0f32; NQ * NQ];
-    for i in 0..NQ {
-        for j in 0..NQ {
-            out[i * NQ + j] = m[i * NQ + j] - m[j * NQ + i];
+    let addr = out.as_mut_ptr() as usize;
+    let mp = m.as_ptr() as usize;
+    super::pool::run_chunked(NQ, |i0, i1| unsafe {
+        let o = std::slice::from_raw_parts_mut(addr as *mut f32, NQ * NQ);
+        let m = std::slice::from_raw_parts(mp as *const f32, NQ * NQ);
+        for i in i0..i1 {
+            for j in 0..NQ {
+                o[i * NQ + j] = m[i * NQ + j] - m[j * NQ + i];
+            }
         }
-    }
+    });
     out
 }
 
 fn normalize_adj(roor: &[f32]) -> Vec<f32> {
     let mut adj = vec![0f32; NQ * NQ];
-    for i in 0..NQ {
-        let mut s = 0f32;
-        for j in 0..NQ {
-            let v = 1.0 / (1.0 + (-roor[i * NQ + j]).exp());
-            adj[i * NQ + j] = v;
-            s += v;
+    let addr = adj.as_mut_ptr() as usize;
+    let rp = roor.as_ptr() as usize;
+    super::pool::run_chunked(NQ, |i0, i1| unsafe {
+        let a = std::slice::from_raw_parts_mut(addr as *mut f32, NQ * NQ);
+        let roor = std::slice::from_raw_parts(rp as *const f32, NQ * NQ);
+        for i in i0..i1 {
+            let mut s = 0f32;
+            for j in 0..NQ {
+                let v = 1.0 / (1.0 + (-roor[i * NQ + j]).exp());
+                a[i * NQ + j] = v;
+                s += v;
+            }
+            let inv = 1.0 / s.max(1.0);
+            for j in 0..NQ {
+                a[i * NQ + j] *= inv;
+            }
         }
-        let inv = 1.0 / s.max(1.0);
-        for j in 0..NQ {
-            adj[i * NQ + j] *= inv;
-        }
-    }
+    });
     adj
 }
 
 fn matmul(a: &[f32], b: &[f32]) -> Vec<f32> {
     let mut out = vec![0f32; NQ * NQ];
-    for i in 0..NQ {
-        for k in 0..NQ {
-            let aik = a[i * NQ + k];
-            if aik == 0.0 {
-                continue;
-            }
-            for j in 0..NQ {
-                out[i * NQ + j] += aik * b[k * NQ + j];
+    let addr = out.as_mut_ptr() as usize;
+    let (ap, bp) = (a.as_ptr() as usize, b.as_ptr() as usize);
+    super::pool::run_chunked(NQ, |i0, i1| unsafe {
+        let o = std::slice::from_raw_parts_mut(addr as *mut f32, NQ * NQ);
+        let a = std::slice::from_raw_parts(ap as *const f32, NQ * NQ);
+        let b = std::slice::from_raw_parts(bp as *const f32, NQ * NQ);
+        for i in i0..i1 {
+            let orow = &mut o[i * NQ..(i + 1) * NQ];
+            for k in 0..NQ {
+                let aik = a[i * NQ + k];
+                if aik == 0.0 {
+                    continue;
+                }
+                let brow = &b[k * NQ..(k + 1) * NQ];
+                for j in 0..NQ {
+                    orow[j] += aik * brow[j];
+                }
             }
         }
-    }
+    });
     out
 }
 
 fn finalize_rel(dir: &[f32], adj: &[f32], a2: &[f32], a3: &[f32], a: f32) -> Vec<f32> {
     let mut rel = vec![0f32; NQ * NQ];
-    for i in 0..NQ {
-        for j in 0..NQ {
-            let c = adj[i * NQ + j] + 0.5 * a2[i * NQ + j] + 0.25 * a3[i * NQ + j];
-            let ct = adj[j * NQ + i] + 0.5 * a2[j * NQ + i] + 0.25 * a3[j * NQ + i];
-            rel[i * NQ + j] = a * (c - ct) + dir[i * NQ + j];
+    let addr = rel.as_mut_ptr() as usize;
+    let (dp, ap, bp, cp) = (
+        dir.as_ptr() as usize,
+        adj.as_ptr() as usize,
+        a2.as_ptr() as usize,
+        a3.as_ptr() as usize,
+    );
+    super::pool::run_chunked(NQ, |i0, i1| unsafe {
+        let rel = std::slice::from_raw_parts_mut(addr as *mut f32, NQ * NQ);
+        let dir = std::slice::from_raw_parts(dp as *const f32, NQ * NQ);
+        let adj = std::slice::from_raw_parts(ap as *const f32, NQ * NQ);
+        let a2 = std::slice::from_raw_parts(bp as *const f32, NQ * NQ);
+        let a3 = std::slice::from_raw_parts(cp as *const f32, NQ * NQ);
+        for i in i0..i1 {
+            for j in 0..NQ {
+                let c = adj[i * NQ + j] + 0.5 * a2[i * NQ + j] + 0.25 * a3[i * NQ + j];
+                let ct = adj[j * NQ + i] + 0.5 * a2[j * NQ + i] + 0.25 * a3[j * NQ + i];
+                rel[i * NQ + j] = a * (c - ct) + dir[i * NQ + j];
+            }
         }
-    }
+    });
     rel
 }
 
 /// Bottom/right zero pad by one, matching `pad_rb` in the CUDA path.
 fn pad_rb(x: &Tensor) -> Tensor {
     let (h, w, c) = (x.h + 1, x.w + 1, x.c);
-    let mut out = vec![0f32; h * w * c];
-    for y in 0..x.h {
-        let s = y * x.w * c;
-        let d = y * w * c;
-        out[d..d + x.w * c].copy_from_slice(&x.data[s..s + x.w * c]);
-    }
+    let (ih, iw) = (x.h, x.w);
+    let mut out = uninit_vec(h * w * c);
+    let addr = out.as_mut_ptr() as usize;
+    let src = x.data.as_ptr() as usize;
+    super::pool::run_chunked(h, |y0, y1| unsafe {
+        let o = std::slice::from_raw_parts_mut(addr as *mut f32, h * w * c);
+        let s = std::slice::from_raw_parts(src as *const f32, ih * iw * c);
+        for y in y0..y1 {
+            if y < ih {
+                o[y * w * c..y * w * c + iw * c].copy_from_slice(&s[y * iw * c..(y + 1) * iw * c]);
+                o[y * w * c + iw * c..(y + 1) * w * c].fill(0.0);
+            } else {
+                o[y * w * c..(y + 1) * w * c].fill(0.0);
+            }
+        }
+    });
     Tensor { h, w, c, data: out }
 }
 
@@ -924,24 +1296,12 @@ fn pad_rb(x: &Tensor) -> Tensor {
 fn pool2_s1(x: &Tensor) -> Tensor {
     let (h, w, c) = (x.h - 1, x.w - 1, x.c);
     let mut out = uninit_vec(h * w * c);
-    let threads = std::thread::available_parallelism()
-        .map(|v| v.get())
-        .unwrap_or(8)
-        .min(h);
-    let per = h.div_ceil(threads);
     let addr = out.as_mut_ptr() as usize;
     let src = x.data.as_ptr() as usize;
     let iw = x.w;
-    std::thread::scope(|s| {
-        let mut y0 = 0usize;
-        while y0 < h {
-            let y1 = (y0 + per).min(h);
-            s.spawn(move || unsafe {
-                let o = std::slice::from_raw_parts_mut(addr as *mut f32, h * w * c);
-                pool_rows(src as *const f32, iw, w, c, o, y0, y1);
-            });
-            y0 = y1;
-        }
+    super::pool::run_chunked(h, |y0, y1| unsafe {
+        let o = std::slice::from_raw_parts_mut(addr as *mut f32, h * w * c);
+        pool_rows(src as *const f32, iw, w, c, o, y0, y1);
     });
     Tensor { h, w, c, data: out }
 }
@@ -1046,9 +1406,15 @@ mod tests {
         let Some(net) = model() else { return };
         let img: Vec<f32> = (0..3 * IMG * IMG).map(|i| ((i * 7) % 101) as f32 / 101.0).collect();
         let _ = net.forward(&img).expect("warmup");
-        let t = std::time::Instant::now();
-        let o = net.forward(&img).expect("forward");
-        println!("forward {:.0} ms (warm)", t.elapsed().as_secs_f64() * 1e3);
+        let _ = net.forward(&img).expect("warmup");
+        let mut best = f64::MAX;
+        let mut o = net.forward(&img).expect("forward");
+        for _ in 0..4 {
+            let t = std::time::Instant::now();
+            o = net.forward(&img).expect("forward");
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("forward {:.0} ms (warm best-of-5)", best);
         println!("  logits {} boxes {} rel {} warp {}", o.logits.len(), o.boxes.len(), o.rel.len(), o.warp.len());
     }
 }

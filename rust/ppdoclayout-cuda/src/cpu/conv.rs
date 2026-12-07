@@ -68,28 +68,16 @@ impl PackedConv {
         (oh, ow)
     }
 
-    pub fn forward(&self, input: &[f32], ih: usize, iw: usize, out: &mut [f32], threads: usize) {
+    pub fn forward(&self, input: &[f32], ih: usize, iw: usize, out: &mut [f32], _threads: usize) {
         let (oh, ow) = self.out_hw(ih, iw);
         assert_eq!(out.len(), oh * ow * self.oc, "output buffer size");
-        let threads = threads.max(1).min(oh.max(1));
-        let per = oh.div_ceil(threads);
         let addr = out.as_mut_ptr() as usize;
         let total = out.len();
-        std::thread::scope(|s| {
-            let mut rest = 0usize;
-            for _ in 0..threads {
-                let n = per.min(oh - rest);
-                if n == 0 {
-                    break;
-                }
-                let (y0, y1) = (rest, rest + n);
-                rest += n;
-                let inp = input;
-                s.spawn(move || unsafe {
-                    let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
-                    self.rows(inp, ih, iw, oh, ow, o, y0, y1);
-                });
-            }
+        // one contiguous row band per thread: the filter bank for an output-channel block
+        // then stays in L2 for the whole band instead of being re-streamed per row
+        super::pool::run_chunked(oh, |y0, y1| unsafe {
+            let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
+            self.rows(input, ih, iw, oh, ow, o, y0, y1);
         });
     }
 
@@ -239,6 +227,99 @@ impl PackedConv {
             }
         }
     }
+    /// A 1x1 convolution whose input is the channel concatenation of `parts`, consumed
+    /// without ever being materialised. Every caller that concatenates seven feature maps
+    /// only to run one 1x1 over them (`hg_block.agg0`, `csp.c1`/`c2`) pays a write and a
+    /// read of the joined tensor for nothing; the kernel just walks the parts in order.
+    pub fn forward_parts(&self, parts: &[(&[f32], usize)], ih: usize, iw: usize, out: &mut [f32]) {
+        debug_assert_eq!(self.k, 1);
+        debug_assert_eq!(self.stride, 1);
+        debug_assert_eq!(self.pad, 0);
+        let npx = ih * iw;
+        let total = out.len();
+        let addr = out.as_mut_ptr() as usize;
+        let pts: Vec<(usize, usize)> = parts.iter().map(|(d, c)| (d.as_ptr() as usize, *c)).collect();
+        let ic: usize = pts.iter().map(|(_, c)| *c).sum();
+        assert_eq!(ic, self.ic, "parts describe {ic} channels, weights want {}", self.ic);
+        let pts: &[(usize, usize)] = &pts;
+        super::pool::run_chunked(ih, |y0, y1| unsafe {
+            let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
+            self.rows_parts(pts, iw, npx, o, y0, y1);
+        });
+    }
+
+    unsafe fn rows_parts(
+        &self,
+        parts: &[(usize, usize)],
+        iw: usize,
+        npx: usize,
+        out: &mut [f32],
+        y0: usize,
+        y1: usize,
+    ) {
+        let ocb = self.oc.div_ceil(64);
+        for b in 0..ocb {
+            let wb = self.w.as_ptr().add(b * self.ic * 64);
+            for y in y0..y1 {
+                let mut x = 0usize;
+                while x + 4 <= iw {
+                    let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+                    let mut icb = 0usize;
+                    for &(pp, pc) in parts {
+                        let src = std::slice::from_raw_parts(pp as *const f32, npx * pc);
+                        for c in 0..pc {
+                            let s = src.as_ptr().add((y * iw + x) * pc + c);
+                            let wp = wb.add((icb + c) * 64);
+                            let w0 = _mm512_loadu_ps(wp);
+                            let w1 = _mm512_loadu_ps(wp.add(16));
+                            let w2 = _mm512_loadu_ps(wp.add(32));
+                            let w3 = _mm512_loadu_ps(wp.add(48));
+                            for i in 0..4 {
+                                let xv = _mm512_set1_ps(*s.add(i * pc));
+                                acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
+                                acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
+                                acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
+                                acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
+                            }
+                        }
+                        icb += pc;
+                    }
+                    for i in 0..4 {
+                        for j in 0..4 {
+                            let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
+                            let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
+                            let off = (y * iw + x + i) * self.oc + b * 64 + j * 16;
+                            store16(out.as_mut_ptr().add(off), a, self.oc.saturating_sub(b * 64 + j * 16));
+                        }
+                    }
+                    x += 4;
+                }
+                while x < iw {
+                    let mut acc = [_mm512_setzero_ps(); 4];
+                    let mut icb = 0usize;
+                    for &(pp, pc) in parts {
+                        let src = std::slice::from_raw_parts(pp as *const f32, npx * pc);
+                        for c in 0..pc {
+                            let xv = _mm512_set1_ps(*src.as_ptr().add((y * iw + x) * pc + c));
+                            let wp = wb.add((icb + c) * 64);
+                            for j in 0..4 {
+                                acc[j] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(j * 16)), acc[j]);
+                            }
+                        }
+                        icb += pc;
+                    }
+                    let base = (y * iw + x) * self.oc + b * 64;
+                    for j in 0..4 {
+                        let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
+                        let a = apply_act(_mm512_add_ps(acc[j], bias), self.act);
+                        store16(out.as_mut_ptr().add(base + j * 16), a, self.oc.saturating_sub(b * 64 + j * 16));
+                    }
+                    x += 1;
+                }
+            }
+        }
+    }
+
     /// Shift-GEMM: every tap is a GEMM over a row-contiguous slice of the NHWC input.
     #[allow(dead_code)]
     fn gemm_forward(&self, input: &[f32], ih: usize, iw: usize, out: &mut [f32], threads: usize) {

@@ -34,76 +34,80 @@ impl PackedDw {
         (oh, ow)
     }
 
-    pub fn forward(&self, input: &[f32], ih: usize, iw: usize, out: &mut [f32], threads: usize) {
+    pub fn forward(&self, input: &[f32], ih: usize, iw: usize, out: &mut [f32], _threads: usize) {
         let (oh, ow) = self.out_hw(ih, iw);
         assert_eq!(out.len(), oh * ow * self.c);
-        let threads = threads.max(1).min(oh.max(1));
-        let per = oh.div_ceil(threads);
         let addr = out.as_mut_ptr() as usize;
         let total = out.len();
-        std::thread::scope(|s| {
-            let mut rest = 0usize;
-            for _ in 0..threads {
-                let n = per.min(oh - rest);
-                if n == 0 {
-                    break;
-                }
-                let (y0, y1) = (rest, rest + n);
-                rest += n;
-                s.spawn(move || unsafe {
-                    let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
-                    self.rows(input, ih, iw, ow, o, y0, y1);
-                });
-            }
+        super::pool::run_chunked(oh, |y0, y1| unsafe {
+            let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
+            self.rows(input, ih, iw, ow, o, y0, y1);
         });
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn rows(&self, input: &[f32], ih: usize, iw: usize, ow: usize, out: &mut [f32], y0: usize, y1: usize) {
         let c = self.c;
+        let k = self.k;
         let vec = c / 16 * 16;
+        let mut so = [0usize; 49];
+        let mut wo = [0usize; 49];
         for y in y0..y1 {
             let ybase = y * self.stride;
             for x in 0..ow {
                 let xbase = x * self.stride;
-                let dst = out.as_mut_ptr().add((y * ow + x) * c);
-                // start from the bias
-                for ch in 0..c {
-                    *dst.add(ch) = *self.b.get_unchecked(ch);
-                }
-                for ky in 0..self.k {
+                // Resolve the valid taps once per pixel; the inner channel loop then
+                // accumulates in a register instead of round-tripping `dst` k*k times.
+                let mut nt = 0usize;
+                for ky in 0..k {
                     let iy = ybase as isize + ky as isize - self.pad as isize;
                     if iy < 0 || iy >= ih as isize {
                         continue;
                     }
-                    for kx in 0..self.k {
+                    for kx in 0..k {
                         let ix = xbase as isize + kx as isize - self.pad as isize;
                         if ix < 0 || ix >= iw as isize {
                             continue;
                         }
-                        let src = input.as_ptr().add((iy as usize * iw + ix as usize) * c);
-                        let wp = self.w.as_ptr().add((ky * self.k + kx) * c);
-                        let mut ch = 0usize;
-                        while ch + 16 <= vec {
-                            let a = _mm512_loadu_ps(dst.add(ch));
-                            let v = _mm512_loadu_ps(src.add(ch));
-                            let wv = _mm512_loadu_ps(wp.add(ch));
-                            _mm512_storeu_ps(dst.add(ch), _mm512_fmadd_ps(v, wv, a));
-                            ch += 16;
-                        }
-                        while ch < c {
-                            *dst.add(ch) += *src.add(ch) * *wp.add(ch);
-                            ch += 1;
-                        }
+                        so[nt] = (iy as usize * iw + ix as usize) * c;
+                        wo[nt] = (ky * k + kx) * c;
+                        nt += 1;
                     }
+                }
+                let dst = out.as_mut_ptr().add((y * ow + x) * c);
+                let mut ch = 0usize;
+                while ch + 16 <= vec {
+                    let mut acc = _mm512_loadu_ps(self.b.as_ptr().add(ch));
+                    for t in 0..nt {
+                        let v = _mm512_loadu_ps(input.as_ptr().add(so[t] + ch));
+                        let wv = _mm512_loadu_ps(self.w.as_ptr().add(wo[t] + ch));
+                        acc = _mm512_fmadd_ps(v, wv, acc);
+                    }
+                    _mm512_storeu_ps(dst.add(ch), acc);
+                    ch += 16;
+                }
+                while ch < c {
+                    let mut acc = *self.b.get_unchecked(ch);
+                    for t in 0..nt {
+                        acc += *input.get_unchecked(so[t] + ch) * *self.w.get_unchecked(wo[t] + ch);
+                    }
+                    *dst.add(ch) = acc;
+                    ch += 1;
                 }
                 match self.act {
                     Act::None => {}
                     Act::Relu => {
-                        for ch in 0..c {
+                        let mut ch = 0usize;
+                        while ch + 16 <= vec {
+                            let v = _mm512_loadu_ps(dst.add(ch));
+                            _mm512_storeu_ps(dst.add(ch), _mm512_max_ps(v, _mm512_setzero_ps()));
+                            ch += 16;
+                        }
+                        while ch < c {
                             if *dst.add(ch) < 0.0 {
                                 *dst.add(ch) = 0.0;
                             }
+                            ch += 1;
                         }
                     }
                     Act::Silu => {

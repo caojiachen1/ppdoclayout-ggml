@@ -4,12 +4,38 @@
 //! all stream over `data` linearly. Scalar for now; the conv layer is the only place
 //! where a hand-written SIMD kernel pays off at these sizes, and it already has one.
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Tensor {
     pub h: usize,
     pub w: usize,
     pub c: usize,
     pub data: Vec<f32>,
+}
+
+/// Buffers whose contents are fully overwritten by the producer skip the zero fill;
+/// a fresh 50 MB `vec![0.0; n]` otherwise costs a page fault per 4 KB before the copy.
+fn uninit(n: usize) -> Vec<f32> {
+    let mut v = Vec::with_capacity(n);
+    unsafe { v.set_len(n) };
+    v
+}
+
+impl Clone for Tensor {
+    fn clone(&self) -> Self {
+        let n = self.data.len();
+        if n < (1 << 16) {
+            return Tensor { h: self.h, w: self.w, c: self.c, data: self.data.clone() };
+        }
+        let mut out = uninit(n);
+        let src = self.data.as_ptr() as usize;
+        let dst = out.as_mut_ptr() as usize;
+        super::pool::run_chunked(n, |e0, e1| unsafe {
+            let s = std::slice::from_raw_parts(src as *const f32, n);
+            let d = std::slice::from_raw_parts_mut(dst as *mut f32, n);
+            d[e0..e1].copy_from_slice(&s[e0..e1]);
+        });
+        Tensor { h: self.h, w: self.w, c: self.c, data: out }
+    }
 }
 
 impl Tensor {
@@ -35,83 +61,144 @@ impl Tensor {
     pub fn add_inplace(&mut self, other: &Tensor) {
         assert_eq!(self.data.len(), other.data.len());
         let n = self.data.len();
-        let a = self.data.as_mut_ptr();
-        let b = other.data.as_ptr();
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut i = 0usize;
-            while i + 16 <= n {
-                let x = _mm512_add_ps(_mm512_loadu_ps(a.add(i)), _mm512_loadu_ps(b.add(i)));
-                _mm512_storeu_ps(a.add(i), x);
-                i += 16;
-            }
-            while i < n {
-                *a.add(i) += *b.add(i);
-                i += 1;
-            }
-        }
+        let a = self.data.as_mut_ptr() as usize;
+        let b = other.data.as_ptr() as usize;
+        let chunks = n.div_ceil(1 << 15);
+        super::pool::run(chunks, |i| unsafe {
+            let o = i * (1 << 15);
+            let e = (o + (1 << 15)).min(n);
+            add_block(a as *mut f32, b as *const f32, o, e);
+        });
     }
 
     /// `out = a + b`, `a` and `b` sharing shape.
     pub fn add(a: &Tensor, b: &Tensor) -> Tensor {
-        let mut out = a.clone();
-        out.add_inplace(b);
-        out
+        assert_eq!(a.data.len(), b.data.len());
+        let n = a.data.len();
+        let mut out = uninit(n);
+        let (pa, pb) = (a.data.as_ptr() as usize, b.data.as_ptr() as usize);
+        let dst = out.as_mut_ptr() as usize;
+        let chunks = n.div_ceil(1 << 15);
+        super::pool::run(chunks, |i| unsafe {
+            let o = i * (1 << 15);
+            let e = (o + (1 << 15)).min(n);
+            add_to(dst as *mut f32, pa as *const f32, pb as *const f32, o, e);
+        });
+        Tensor { h: a.h, w: a.w, c: a.c, data: out }
     }
 
     pub fn scale_inplace(&mut self, s: f32) {
-        for v in &mut self.data {
-            *v *= s;
-        }
+        let n = self.data.len();
+        let p = self.data.as_mut_ptr() as usize;
+        let chunks = n.div_ceil(1 << 15);
+        super::pool::run(chunks, |i| unsafe {
+            use std::arch::x86_64::*;
+            let o = i * (1 << 15);
+            let e = (o + (1 << 15)).min(n);
+            let sv = _mm512_set1_ps(s);
+            let mut j = o;
+            while j + 16 <= e {
+                let d = p as *mut f32;
+                _mm512_storeu_ps(d.add(j), _mm512_mul_ps(_mm512_loadu_ps(d.add(j)), sv));
+                j += 16;
+            }
+            while j < e {
+                *(p as *mut f32).add(j) *= s;
+                j += 1;
+            }
+        });
     }
 
     pub fn silu_inplace(&mut self) {
         let n = self.data.len();
         let p = self.data.as_mut_ptr() as usize;
-        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8);
-        let chunk = n.div_ceil(threads).max(4096);
-        std::thread::scope(|s| {
-            let mut o = 0usize;
-            while o < n {
-                let e = (o + chunk).min(n);
-                s.spawn(move || unsafe { silu_block((p as *mut f32).add(o), e - o) });
-                o = e;
-            }
+        let chunks = n.div_ceil(1 << 14);
+        super::pool::run(chunks, |i| unsafe {
+            let o = i * (1 << 14);
+            let e = (o + (1 << 14)).min(n);
+            silu_block((p as *mut f32).add(o), e - o);
         });
     }
 
     pub fn relu_inplace(&mut self) {
         let n = self.data.len();
-        let p = self.data.as_mut_ptr();
-        unsafe {
+        let p = self.data.as_mut_ptr() as usize;
+        let chunks = n.div_ceil(1 << 15);
+        super::pool::run(chunks, |i| unsafe {
             use std::arch::x86_64::*;
+            let o = i * (1 << 15);
+            let e = (o + (1 << 15)).min(n);
             let zero = _mm512_setzero_ps();
-            let mut i = 0usize;
-            while i + 16 <= n {
-                _mm512_storeu_ps(p.add(i), _mm512_max_ps(_mm512_loadu_ps(p.add(i)), zero));
-                i += 16;
+            let d = p as *mut f32;
+            let mut j = o;
+            while j + 16 <= e {
+                _mm512_storeu_ps(d.add(j), _mm512_max_ps(_mm512_loadu_ps(d.add(j)), zero));
+                j += 16;
             }
-            while i < n {
-                if *p.add(i) < 0.0 {
-                    *p.add(i) = 0.0;
+            while j < e {
+                if *d.add(j) < 0.0 {
+                    *d.add(j) = 0.0;
                 }
-                i += 1;
+                j += 1;
             }
-        }
+        });
     }
 
     /// Exact (erf) GELU, matching Paddle's `nn.GELU` default.
     pub fn gelu_inplace(&mut self) {
-        for v in &mut self.data {
-            let x = *v;
-            *v = 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2));
-        }
+        let n = self.data.len();
+        let p = self.data.as_mut_ptr() as usize;
+        let chunks = n.div_ceil(1 << 15);
+        super::pool::run(chunks, |i| unsafe {
+            use std::arch::x86_64::*;
+            let o = i * (1 << 15);
+            let e = (o + (1 << 15)).min(n);
+            let d = p as *mut f32;
+            let half = _mm512_set1_ps(0.5);
+            let one = _mm512_set1_ps(1.0);
+            let rcp = _mm512_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+            let mut j = o;
+            while j + 16 <= e {
+                let x = _mm512_loadu_ps(d.add(j));
+                let g = _mm512_mul_ps(
+                    _mm512_mul_ps(half, x),
+                    _mm512_add_ps(one, erf512(_mm512_mul_ps(x, rcp))),
+                );
+                _mm512_storeu_ps(d.add(j), g);
+                j += 16;
+            }
+            while j < e {
+                let x = *d.add(j);
+                *d.add(j) = 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2));
+                j += 1;
+            }
+        });
     }
 
     pub fn sigmoid_inplace(&mut self) {
-        for v in &mut self.data {
-            *v = 1.0 / (1.0 + (-*v).exp());
-        }
+        let n = self.data.len();
+        let p = self.data.as_mut_ptr() as usize;
+        let chunks = n.div_ceil(1 << 15);
+        super::pool::run(chunks, |i| unsafe {
+            use std::arch::x86_64::*;
+            let o = i * (1 << 15);
+            let e = (o + (1 << 15)).min(n);
+            let d = p as *mut f32;
+            let one = _mm512_set1_ps(1.0);
+            let zero = _mm512_setzero_ps();
+            let mut j = o;
+            while j + 16 <= e {
+                let x = _mm512_loadu_ps(d.add(j));
+                let s = _mm512_div_ps(one, _mm512_add_ps(one, exp512(_mm512_sub_ps(zero, x))));
+                _mm512_storeu_ps(d.add(j), s);
+                j += 16;
+            }
+            while j < e {
+                let v = *d.add(j);
+                *d.add(j) = 1.0 / (1.0 + (-v).exp());
+                j += 1;
+            }
+        });
     }
 
     /// Channel-wise concat of tensors that share h and w.
@@ -120,7 +207,7 @@ impl Tensor {
         let w = parts[0].w;
         let rows = h * w;
         let total: usize = parts.iter().map(|p| p.c).sum();
-        let mut data = vec![0f32; rows * total];
+        let mut data = uninit(rows * total);
         let mut desc: Vec<(usize, usize, usize)> = Vec::with_capacity(parts.len());
         let mut base = 0usize;
         for p in parts {
@@ -128,23 +215,14 @@ impl Tensor {
             base += p.c;
         }
         let addr = data.as_mut_ptr() as usize;
-        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8).min(rows);
-        let per = rows.div_ceil(threads).max(1);
-        std::thread::scope(|s| {
-            let mut r0 = 0usize;
-            while r0 < rows {
-                let r1 = (r0 + per).min(rows);
-                let d = &desc;
-                s.spawn(move || unsafe {
-                    let o = std::slice::from_raw_parts_mut(addr as *mut f32, rows * total);
-                    for r in r0..r1 {
-                        for &(p, c, b) in d {
-                            let src = std::slice::from_raw_parts((p as *const f32).add(r * c), c);
-                            o[r * total + b..r * total + b + c].copy_from_slice(src);
-                        }
-                    }
-                });
-                r0 = r1;
+        let d = &desc;
+        super::pool::run_chunked(rows, |r0, r1| unsafe {
+            let o = std::slice::from_raw_parts_mut(addr as *mut f32, rows * total);
+            for r in r0..r1 {
+                for &(p, c, b) in d {
+                    let src = std::slice::from_raw_parts((p as *const f32).add(r * c), c);
+                    o[r * total + b..r * total + b + c].copy_from_slice(src);
+                }
             }
         });
         Tensor { h, w, c: total, data }
@@ -153,74 +231,99 @@ impl Tensor {
     /// Nearest-neighbour 2x upsample.
     pub fn upsample2(&self) -> Tensor {
         let (h2, w2) = (self.h * 2, self.w * 2);
-        let mut out = vec![0f32; h2 * w2 * self.c];
-        for y in 0..h2 {
-            let sy = y / 2;
-            for x in 0..w2 {
-                let sx = x / 2;
-                let s = (sy * self.w + sx) * self.c;
-                let d = (y * w2 + x) * self.c;
-                out[d..d + self.c].copy_from_slice(&self.data[s..s + self.c]);
+        let c = self.c;
+        let mut out = uninit(h2 * w2 * c);
+        let src = self.data.as_ptr() as usize;
+        let dst = out.as_mut_ptr() as usize;
+        super::pool::run_chunked(h2, |y0, y1| unsafe {
+            let s = std::slice::from_raw_parts(src as *const f32, self.h * self.w * c);
+            let d = std::slice::from_raw_parts_mut(dst as *mut f32, h2 * w2 * c);
+            for y in y0..y1 {
+                let sy = y / 2;
+                let row = &s[sy * self.w * c..(sy + 1) * self.w * c];
+                let orow = &mut d[y * w2 * c..(y + 1) * w2 * c];
+                for x in 0..self.w {
+                    let px = &row[x * c..x * c + c];
+                    orow[2 * x * c..2 * x * c + c].copy_from_slice(px);
+                    orow[(2 * x + 1) * c..(2 * x + 1) * c + c].copy_from_slice(px);
+                }
             }
-        }
-        Tensor { h: h2, w: w2, c: self.c, data: out }
+        });
+        Tensor { h: h2, w: w2, c, data: out }
     }
 
-    /// 22 max pool with stride 2, padding the bottom/right when odd.
+    /// 2x2 max pool with stride 2, padding the bottom/right when odd.
     pub fn maxpool2(&self) -> Tensor {
         let h2 = self.h.div_ceil(2);
         let w2 = self.w.div_ceil(2);
-        let mut out = vec![f32::NEG_INFINITY; h2 * w2 * self.c];
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let dy = y / 2;
-                let dx = x / 2;
-                let s = (y * self.w + x) * self.c;
-                let d = (dy * w2 + dx) * self.c;
-                for c in 0..self.c {
-                    let v = self.data[s + c];
-                    if v > out[d + c] {
-                        out[d + c] = v;
+        let c = self.c;
+        let mut out = uninit(h2 * w2 * c);
+        let src = self.data.as_ptr() as usize;
+        let dst = out.as_mut_ptr() as usize;
+        let (ih, iw) = (self.h, self.w);
+        super::pool::run_chunked(h2, |y0, y1| unsafe {
+            let s = std::slice::from_raw_parts(src as *const f32, ih * iw * c);
+            let d = std::slice::from_raw_parts_mut(dst as *mut f32, h2 * w2 * c);
+            let mut v = vec![0f32; c];
+            let mut t = vec![0f32; c];
+            for dy in y0..y1 {
+                for dx in 0..w2 {
+                    let (y0i, y1i) = (2 * dy, (2 * dy + 1).min(ih - 1));
+                    let (x0i, x1i) = (2 * dx, (2 * dx + 1).min(iw - 1));
+                    let a = (y0i * iw + x0i) * c;
+                    let b = (y0i * iw + x1i) * c;
+                    let e = (y1i * iw + x0i) * c;
+                    let f = (y1i * iw + x1i) * c;
+                    v.copy_from_slice(&s[a..a + c]);
+                    for src_i in [b, e, f] {
+                        t.copy_from_slice(&s[src_i..src_i + c]);
+                        for ch in 0..c {
+                            if t[ch] > v[ch] {
+                                v[ch] = t[ch];
+                            }
+                        }
                     }
+                    let o = (dy * w2 + dx) * c;
+                    d[o..o + c].copy_from_slice(&v);
                 }
             }
-        }
-        Tensor { h: h2, w: w2, c: self.c, data: out }
+        });
+        Tensor { h: h2, w: w2, c, data: out }
     }
 
     /// Layer norm over the channel axis, per row.
     pub fn layer_norm_inplace(&mut self, gamma: &[f32], beta: &[f32], eps: f32) {
         let c = self.c;
-        for r in self.data.chunks_mut(c) {
-            let mean = r.iter().sum::<f32>() / c as f32;
-            let var = r.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / c as f32;
-            let inv = 1.0 / (var + eps).sqrt();
-            for i in 0..c {
-                r[i] = (r[i] - mean) * inv * gamma[i] + beta[i];
-            }
+        let rows = self.rows();
+        if c == 0 || rows == 0 {
+            return;
         }
+        let p = self.data.as_mut_ptr() as usize;
+        let (gp, bp) = (gamma.as_ptr() as usize, beta.as_ptr() as usize);
+        super::pool::run_chunked(rows, |r0, r1| unsafe {
+            let d = p as *mut f32;
+            for r in r0..r1 {
+                let row = std::slice::from_raw_parts_mut(d.add(r * c), c);
+                layer_norm_row(row, gp as *const f32, bp as *const f32, eps);
+            }
+        });
     }
 
     /// Softmax over the channel axis, per row.
     pub fn softmax_inplace(&mut self) {
         let c = self.c;
-        for r in self.data.chunks_mut(c) {
-            let mut m = f32::NEG_INFINITY;
-            for v in r.iter() {
-                if *v > m {
-                    m = *v;
-                }
-            }
-            let mut sum = 0f32;
-            for v in r.iter_mut() {
-                *v = (*v - m).exp();
-                sum += *v;
-            }
-            let inv = 1.0 / sum;
-            for v in r.iter_mut() {
-                *v *= inv;
-            }
+        let rows = self.rows();
+        if c == 0 || rows == 0 {
+            return;
         }
+        let p = self.data.as_mut_ptr() as usize;
+        super::pool::run_chunked(rows, |r0, r1| unsafe {
+            let d = p as *mut f32;
+            for r in r0..r1 {
+                let row = std::slice::from_raw_parts_mut(d.add(r * c), c);
+                softmax_row(row);
+            }
+        });
     }
 
     /// `out = x @ w + b` with `w` laid out `[ic][oc]`.
@@ -230,130 +333,127 @@ impl Tensor {
     pub fn linear(&self, w: &[f32], b: &[f32], oc: usize) -> Tensor {
         let rows = self.rows();
         let ic = self.c;
-        assert_eq!(w.len(), ic * oc.div_ceil(64) * 64, "w must be padded to 64-wide rows");
-        assert!(b.len() >= oc.div_ceil(64) * 64, "b must be padded to 64-wide rows");
-        let mut out = vec![0f32; rows * oc];
-        let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8);
-        let per = rows.div_ceil(threads).max(4);
+        let ocb = oc.div_ceil(64);
+        assert_eq!(w.len(), ic * ocb * 64, "w must be padded to 64-wide rows");
+        assert!(b.len() >= ocb * 64, "b must be padded to 64-wide rows");
+        let mut out = uninit(rows * oc);
         let dst = out.as_mut_ptr() as usize;
         let (xp, wp, bp) = (
             self.data.as_ptr() as usize,
             w.as_ptr() as usize,
             b.as_ptr() as usize,
         );
-        std::thread::scope(|s| {
-            let mut r0 = 0usize;
-            while r0 < rows {
-                let r1 = (r0 + per).min(rows);
-                s.spawn(move || unsafe {
-                    let o = std::slice::from_raw_parts_mut(dst as *mut f32, rows * oc);
-                    gemm_rows(xp as *const f32, wp as *const f32, bp as *const f32, ic, oc, o, r0, r1);
-                });
-                r0 = r1;
+        // Split by output-channel block first: a thread that owns one 64-column strip
+        // reads `ic x 64` weights (64 KB at 256 channels) and then streams its rows, so
+        // the whole call touches each weight once. Splitting by rows only made every
+        // thread stream the entire matrix, which is what made the decoder's 300-row
+        // projections cost twenty times their arithmetic.
+        let bands = (super::pool::threads() / ocb).max(1).min((rows / 8).max(1));
+        super::pool::run(bands * ocb, |t| unsafe {
+            let ob = t % ocb;
+            let band = t / ocb;
+            let r0 = band * rows / bands;
+            let r1 = (band + 1) * rows / bands;
+            if r0 >= r1 {
+                return;
             }
+            let o = std::slice::from_raw_parts_mut(dst as *mut f32, rows * oc);
+            gemm_ob(
+                xp as *const f32,
+                wp as *const f32,
+                bp as *const f32,
+                ic,
+                oc,
+                ob,
+                o,
+                r0,
+                r1,
+            );
         });
         Tensor { h: self.h, w: self.w, c: oc, data: out }
     }
 
     /// NCHW -> NHWC, as the network's input conversion.
     pub fn from_chw(chw: &[f32], h: usize, w: usize, c: usize) -> Tensor {
-        let mut out = vec![0f32; h * w * c];
-        for ch in 0..c {
-            for y in 0..h {
-                for x in 0..w {
-                    out[(y * w + x) * c + ch] = chw[(ch * h + y) * w + x];
+        let mut out = uninit(h * w * c);
+        let dst = out.as_mut_ptr() as usize;
+        let src = chw.as_ptr() as usize;
+        super::pool::run_chunked(h, |y0, y1| unsafe {
+            let s = std::slice::from_raw_parts(src as *const f32, h * w * c);
+            let d = std::slice::from_raw_parts_mut(dst as *mut f32, h * w * c);
+            for y in y0..y1 {
+                for ch in 0..c {
+                    let plane = &s[ch * h * w + y * w..ch * h * w + y * w + w];
+                    let row = &mut d[y * w * c..(y + 1) * w * c];
+                    for x in 0..w {
+                        row[x * c + ch] = plane[x];
+                    }
                 }
             }
-        }
+        });
         Tensor { h, w, c, data: out }
     }
 
     /// Cuts a channel range out of a tensor (used by the SPP-like split).
     pub fn slice_channels(&self, start: usize, len: usize) -> Tensor {
         let rows = self.rows();
-        let mut out = vec![0f32; rows * len];
-        for r in 0..rows {
-            let s = r * self.c + start;
-            out[r * len..(r + 1) * len].copy_from_slice(&self.data[s..s + len]);
-        }
+        let c = self.c;
+        let mut out = uninit(rows * len);
+        let src = self.data.as_ptr() as usize;
+        let dst = out.as_mut_ptr() as usize;
+        super::pool::run_chunked(rows, |r0, r1| unsafe {
+            let s = std::slice::from_raw_parts(src as *const f32, rows * c);
+            let d = std::slice::from_raw_parts_mut(dst as *mut f32, rows * len);
+            for r in r0..r1 {
+                d[r * len..(r + 1) * len].copy_from_slice(&s[r * c + start..r * c + start + len]);
+            }
+        });
         Tensor { h: self.h, w: self.w, c: len, data: out }
     }
 }
 
-/// `out[r0..r1] = x @ w + b`, 4 rows x 64 output columns per register block.
-/// `w` must be padded to `[ic][ceil(oc/64)*64]` and `b` likewise so the 512-bit loads
+/// `out[r0..r1, ob*64..] = x @ w + b` for one 64-wide output-channel block.
+/// `w` is padded to `[ic][ceil(oc/64)*64]` and `b` likewise so the 512-bit loads
 /// never run past the end of a row.
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_rows(
+unsafe fn gemm_ob(
     x: *const f32,
     w: *const f32,
     b: *const f32,
     ic: usize,
     oc: usize,
+    ob: usize,
     out: &mut [f32],
     r0: usize,
     r1: usize,
 ) {
     use std::arch::x86_64::*;
-    let ocb = oc.div_ceil(64);
-    let ws = ocb * 64;
-    let mut r = r0;
-    while r + 4 <= r1 {
-        for ob in 0..ocb {
-            let mut a = [[_mm512_setzero_ps(); 4]; 4];
-            for i in 0..ic {
-                let wp = w.add(i * ws + ob * 64);
-                let w0 = _mm512_loadu_ps(wp);
-                let w1 = _mm512_loadu_ps(wp.add(16));
-                let w2 = _mm512_loadu_ps(wp.add(32));
-                let w3 = _mm512_loadu_ps(wp.add(48));
-                for j in 0..4 {
-                    let xv = _mm512_set1_ps(*x.add((r + j) * ic + i));
-                    a[j][0] = _mm512_fmadd_ps(xv, w0, a[j][0]);
-                    a[j][1] = _mm512_fmadd_ps(xv, w1, a[j][1]);
-                    a[j][2] = _mm512_fmadd_ps(xv, w2, a[j][2]);
-                    a[j][3] = _mm512_fmadd_ps(xv, w3, a[j][3]);
-                }
-            }
+    let ws = oc.div_ceil(64) * 64;
+    let mut q = r0;
+    while q + 4 <= r1 {
+        let mut a = [[_mm512_setzero_ps(); 4]; 4];
+        for i in 0..ic {
+            let wp = w.add(i * ws + ob * 64);
+            let w0 = _mm512_loadu_ps(wp);
+            let w1 = _mm512_loadu_ps(wp.add(16));
+            let w2 = _mm512_loadu_ps(wp.add(32));
+            let w3 = _mm512_loadu_ps(wp.add(48));
             for j in 0..4 {
-                for k in 0..4 {
-                    let base = ob * 64 + k * 16;
-                    if base >= oc {
-                        continue;
-                    }
-                    let v = _mm512_add_ps(a[j][k], _mm512_loadu_ps(b.add(base)));
-                    let dst = out.as_mut_ptr().add((r + j) * oc + base);
-                    let rem = oc - base;
-                    if rem >= 16 {
-                        _mm512_storeu_ps(dst, v);
-                    } else {
-                        let mut tmp = [0f32; 16];
-                        _mm512_storeu_ps(tmp.as_mut_ptr(), v);
-                        std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, rem);
-                    }
-                }
+                let xv = _mm512_set1_ps(*x.add((q + j) * ic + i));
+                a[j][0] = _mm512_fmadd_ps(xv, w0, a[j][0]);
+                a[j][1] = _mm512_fmadd_ps(xv, w1, a[j][1]);
+                a[j][2] = _mm512_fmadd_ps(xv, w2, a[j][2]);
+                a[j][3] = _mm512_fmadd_ps(xv, w3, a[j][3]);
             }
         }
-        r += 4;
-    }
-    while r < r1 {
-        for ob in 0..ocb {
-            let mut a = [_mm512_setzero_ps(); 4];
-            for i in 0..ic {
-                let xv = _mm512_set1_ps(*x.add(r * ic + i));
-                let wp = w.add(i * ws + ob * 64);
-                a[0] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), a[0]);
-                a[1] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), a[1]);
-                a[2] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), a[2]);
-                a[3] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(48)), a[3]);
-            }
-            for (k, ak) in a.iter().enumerate() {
+        for j in 0..4 {
+            for k in 0..4 {
                 let base = ob * 64 + k * 16;
                 if base >= oc {
                     continue;
                 }
-                let v = _mm512_add_ps(*ak, _mm512_loadu_ps(b.add(base)));
-                let dst = out.as_mut_ptr().add(r * oc + base);
+                let v = _mm512_add_ps(a[j][k], _mm512_loadu_ps(b.add(base)));
+                let dst = out.as_mut_ptr().add((q + j) * oc + base);
                 let rem = oc - base;
                 if rem >= 16 {
                     _mm512_storeu_ps(dst, v);
@@ -364,13 +464,176 @@ unsafe fn gemm_rows(
                 }
             }
         }
-        r += 1;
+        q += 4;
+    }
+    while q < r1 {
+        let mut a = [_mm512_setzero_ps(); 4];
+        for i in 0..ic {
+            let xv = _mm512_set1_ps(*x.add(q * ic + i));
+            let wp = w.add(i * ws + ob * 64);
+            a[0] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), a[0]);
+            a[1] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), a[1]);
+            a[2] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), a[2]);
+            a[3] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(48)), a[3]);
+        }
+        for (k, ak) in a.iter().enumerate() {
+            let base = ob * 64 + k * 16;
+            if base >= oc {
+                continue;
+            }
+            let v = _mm512_add_ps(*ak, _mm512_loadu_ps(b.add(base)));
+            let dst = out.as_mut_ptr().add(q * oc + base);
+            let rem = oc - base;
+            if rem >= 16 {
+                _mm512_storeu_ps(dst, v);
+            } else {
+                let mut tmp = [0f32; 16];
+                _mm512_storeu_ps(tmp.as_mut_ptr(), v);
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, rem);
+            }
+        }
+        q += 1;
+    }
+}
+
+/// Per-row layer norm, vectorised over the channel axis. The only deviation from the
+/// scalar version is f32 rounding in the order of the reductions.
+unsafe fn layer_norm_row(row: &mut [f32], gamma: *const f32, beta: *const f32, eps: f32) {
+    use std::arch::x86_64::*;
+    let c = row.len();
+    let mut sum = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= c {
+        sum = _mm512_add_ps(sum, _mm512_loadu_ps(row.as_ptr().add(i)));
+        i += 16;
+    }
+    let mut mean: f32 = reduce_lanes(sum);
+    while i < c {
+        mean += row[i];
+        i += 1;
+    }
+    mean /= c as f32;
+    let mv = _mm512_set1_ps(mean);
+    let mut vs = _mm512_setzero_ps();
+    i = 0;
+    while i + 16 <= c {
+        let d = _mm512_sub_ps(_mm512_loadu_ps(row.as_ptr().add(i)), mv);
+        vs = _mm512_fmadd_ps(d, d, vs);
+        i += 16;
+    }
+    let mut var: f32 = reduce_lanes(vs);
+    while i < c {
+        let d = row[i] - mean;
+        var += d * d;
+        i += 1;
+    }
+    var /= c as f32;
+    let inv = 1.0 / (var + eps).sqrt();
+    let iv = _mm512_set1_ps(inv);
+    i = 0;
+    while i + 16 <= c {
+        let d = _mm512_sub_ps(_mm512_loadu_ps(row.as_ptr().add(i)), mv);
+        let g = _mm512_loadu_ps(gamma.add(i));
+        let bb = _mm512_loadu_ps(beta.add(i));
+        let y = _mm512_fmadd_ps(_mm512_mul_ps(d, iv), g, bb);
+        _mm512_storeu_ps(row.as_mut_ptr().add(i), y);
+        i += 16;
+    }
+    while i < c {
+        row[i] = (row[i] - mean) * inv * *gamma.add(i) + *beta.add(i);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn reduce_lanes(v: std::arch::x86_64::__m512) -> f32 {
+    use std::arch::x86_64::*;
+    let h = _mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps(v, 1));
+    let q = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+    let q = _mm_hadd_ps(q, q);
+    _mm_cvtss_f32(_mm_hadd_ps(q, q))
+}
+
+unsafe fn softmax_row(row: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let c = row.len();
+    let mut mx = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut i = 0usize;
+    while i + 16 <= c {
+        mx = _mm512_max_ps(mx, _mm512_loadu_ps(row.as_ptr().add(i)));
+        i += 16;
+    }
+    let mut m = reduce_lanes(mx);
+    while i < c {
+        if row[i] > m {
+            m = row[i];
+        }
+        i += 1;
+    }
+    let mv = _mm512_set1_ps(m);
+    let mut acc = _mm512_setzero_ps();
+    i = 0;
+    while i + 16 <= c {
+        let e = exp512(_mm512_sub_ps(_mm512_loadu_ps(row.as_ptr().add(i)), mv));
+        _mm512_storeu_ps(row.as_mut_ptr().add(i), e);
+        acc = _mm512_add_ps(acc, e);
+        i += 16;
+    }
+    let mut sum = reduce_lanes(acc);
+    while i < c {
+        row[i] = (row[i] - m).exp();
+        sum += row[i];
+        i += 1;
+    }
+    let inv = 1.0 / sum;
+    let iv = _mm512_set1_ps(inv);
+    i = 0;
+    while i + 16 <= c {
+        _mm512_storeu_ps(
+            row.as_mut_ptr().add(i),
+            _mm512_mul_ps(_mm512_loadu_ps(row.as_ptr().add(i)), iv),
+        );
+        i += 16;
+    }
+    while i < c {
+        row[i] *= inv;
+        i += 1;
+    }
+}
+
+/// `dst[o..e] = a[o..e] + b[o..e]`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_to(dst: *mut f32, a: *const f32, b: *const f32, o: usize, e: usize) {
+    use std::arch::x86_64::*;
+    let mut i = o;
+    while i + 16 <= e {
+        let x = _mm512_add_ps(_mm512_loadu_ps(a.add(i)), _mm512_loadu_ps(b.add(i)));
+        _mm512_storeu_ps(dst.add(i), x);
+        i += 16;
+    }
+    while i < e {
+        *dst.add(i) = *a.add(i) + *b.add(i);
+        i += 1;
+    }
+}
+
+/// `dst[o..e] += src[o..e]`.
+unsafe fn add_block(dst: *mut f32, src: *const f32, o: usize, e: usize) {
+    use std::arch::x86_64::*;
+    let mut i = o;
+    while i + 16 <= e {
+        let x = _mm512_add_ps(_mm512_loadu_ps(dst.add(i)), _mm512_loadu_ps(src.add(i)));
+        _mm512_storeu_ps(dst.add(i), x);
+        i += 16;
+    }
+    while i < e {
+        *dst.add(i) += *src.add(i);
+        i += 1;
     }
 }
 
 /// `x * sigmoid(x)` over a block, exp evaluated as 2^(x*log2e).
-unsafe fn silu_block(p: *mut f32, n: usize) {
-    use std::arch::x86_64::*;
+unsafe fn silu_block(p: *mut f32, n: usize) {    use std::arch::x86_64::*;
     let one = _mm512_set1_ps(1.0);
     let zero = _mm512_setzero_ps();
     let vec = n / 16 * 16;
@@ -406,6 +669,26 @@ unsafe fn exp512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     _mm512_scalef_ps(p, n)
 }
 
+/// Vectorised Abramowitz & Stegun 7.1.26, the same polynomial as the scalar `erf` below.
+#[inline(always)]
+unsafe fn erf512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_ps();
+    let one = _mm512_set1_ps(1.0);
+    let neg = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x, zero);
+    let ax = _mm512_mask_sub_ps(x, neg, zero, x);
+    let t = _mm512_div_ps(one, _mm512_fmadd_ps(_mm512_set1_ps(0.327_591_1), ax, one));
+    let mut p = _mm512_set1_ps(1.061_405_4);
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-1.453_152_1));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.421_413_8));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.284_496_72));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.254_829_59));
+    p = _mm512_mul_ps(p, t);
+    p = _mm512_mul_ps(p, exp512(_mm512_sub_ps(zero, _mm512_mul_ps(ax, ax))));
+    let y = _mm512_sub_ps(one, p);
+    _mm512_mask_sub_ps(y, neg, zero, y)
+}
+
 /// Abramowitz & Stegun 7.1.26; |error| < 1.5e-7, enough for f32 activations.
 pub fn erf(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
@@ -422,6 +705,34 @@ pub fn erf(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_alloc() {
+        for mb in [0.3f64, 2.5, 10.0] {
+            let n = (mb * 1024.0 * 1024.0 / 4.0) as usize;
+            let iters = 500;
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                let mut v = Vec::<f32>::with_capacity(n);
+                unsafe { v.set_len(n) };
+                v[0] = 1.0;
+                v[n - 1] = 2.0;
+                std::hint::black_box(&v);
+            }
+            let fresh = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let mut v = Vec::<f32>::with_capacity(n);
+            unsafe { v.set_len(n) };
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                v[0] = 1.0;
+                v[n - 1] = 2.0;
+                std::hint::black_box(&v);
+            }
+            let reuse = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("{mb:5.1} MB  fresh alloc+touch {fresh:8.1} us   reuse {reuse:8.1} us");
+        }
+    }
 
     #[test]
     fn concat_and_slice_roundtrip() {

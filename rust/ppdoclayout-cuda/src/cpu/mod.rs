@@ -8,6 +8,7 @@
 pub mod conv;
 pub mod dw;
 pub mod net;
+pub mod pool;
 pub mod tensor;
 
 pub use conv::{Act, PackedConv};

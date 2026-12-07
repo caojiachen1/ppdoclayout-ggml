@@ -1,25 +1,45 @@
 # ppdoclayout-ggml
 
-[PP-DocLayoutV3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3) and [PP-DocLayoutV4](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors) document layout analysis inference in pure C++ with [ggml](https://github.com/ggml-org/ggml). CPU and CUDA backends, aligned with the official ONNX export on a multi-PDF oracle (V3: identical labels / reading order / selected top-300, score diff < 3e-6, box diff <= 0.001 px, mask IoU ~ 1.0 for every confident detection; V4: identical box count / labels / reading order on 12 pages, quad diff <= 0.001 px, score diff < 5e-6).
+PP-DocLayoutV3 and PP-DocLayoutV4 document-layout analysis, in two runtimes over the
+same weights:
 
-V3 detects 25 layout element classes with boxes, instance masks and reading order. V4 adds direct quadrilateral regression, per-layer box/class heads, S2R reading-order fusion and D²RO ordering, plus a warp head for page rectification.
+- **C++ / ggml** (`src`, `include`, `ggml`) — the reference engine, with a C API and a CLI.
+  CPU and CUDA backends.
+- **Rust** (`rust/ppdoclayout-cuda`) — a self-contained engine that needs neither ggml nor
+  ONNX Runtime. CUDA kernels compiled through NVRTC, or an AVX-512 CPU executor. This is
+  the engine the app links.
+
+Both read the checkpoint directly: `.gguf`, `.safetensors` and `.onnx` are supported, and
+the revision (V3 or V4) is detected from the weight names.
+
+V3 detects 25 layout classes with boxes, instance masks and reading order. V4 replaces the
+masks with direct quadrilateral regression, adds per-layer box/class heads, S2R
+reading-order fusion and D²RO ordering, plus a warp head for page rectification.
 
 ## Features
 
-- Single-file C++ implementation of the full RT-DETR-style pipeline: HGNetV2-L backbone, hybrid encoder, deformable-attention decoder, mask head (V3), quad head + S2R/D²RO ordering (V4)
-- V4 hybrid encoder/decoder with 10-D anchors, per-layer quad regression, graph-side S2R closure and host-side D²RO
-- C API (`ppdoclayout_c` shared library) + CLI + safe Rust crate
-- CPU and CUDA (RTX 20 through RTX 50 / Blackwell) via `ggml_backend_sched`
-- FP32 numerical parity with ONNX Runtime, including on GPU (TF32 disabled via a vendored ggml patch, applied automatically at configure time)
-- CUDA path: whole-graph capture/replay, deformable attention + mask-box ops as
-  GPU kernels, and 1x1 / 3x3-stride1 convs decomposed into batched cuBLAS GEMMs
-  (weights repacked at load; no im2col materialization, no layout transposes)
-- Numerical parity validated against the Paddle2ONNX export that
-  the app ships
+- Full RT-DETR-style pipeline: HGNetV2-L backbone, hybrid encoder, deformable-attention
+  decoder, mask head (V3), quad head + S2R/D²RO ordering (V4)
+- CPU and CUDA backends, from the same weights and the same preprocessing
+- C API (`ppdoclayout_c` shared library), CLI, and a Rust crate
+- FP32 numerics, checked against the official Paddle exports layer by layer
+- CUDA path: whole-graph capture and replay, deformable attention and mask-box ops as GPU
+  kernels, 1x1 and 3x3-stride-1 convolutions as batched cuBLAS GEMMs with repacked weights
+
+## Repository layout
+
+| Path | What it is |
+| --- | --- |
+| `src`, `include` | C++ engine, CLI and C API (`ppdoclayout_c`) |
+| `rust/ppdoclayout-cuda` | native Rust engine, CUDA and AVX-512 CPU |
+| `rust/ppdoclayout` | safe Rust wrapper around the C API |
+| `scripts` | weight conversion and the ONNX tensor-name map |
+| `docs` | C API reference |
 
 ## Build
 
-Requires CMake ≥ 3.18, a C++17 compiler, and optionally the CUDA toolkit (≥ 12.8 recommended).
+The C++ engine needs CMake ≥ 3.18, a C++17 compiler and, optionally, the CUDA toolkit
+(≥ 12.8 recommended).
 
 ```bat
 git clone --recursive https://github.com/caojiachen1/ppdoclayout-ggml
@@ -34,107 +54,109 @@ cmake -S . -B build-cuda -DUSE_CUDA=ON
 cmake --build build-cuda --config Release -j
 ```
 
-The first configure initializes the ggml submodule and applies the
-`patches/ggml-ppdl.patch` (FP32 parity + tagged custom-op GPU support)
-automatically.
+The first configure initialises the ggml submodule and applies
+`patches/ggml-ppdl.patch` (FP32 math mode plus tagged custom-op GPU support). MSVC puts the
+ggml DLLs in `build-<cfg>\bin\Release`; copy them next to the executable (or add that folder
+to `PATH`), otherwise the CLI exits with `0xC0000135`.
 
-## Get the model
+The Rust engine builds with cargo; see [its README](rust/ppdoclayout-cuda/README.md) for
+the required `RUSTFLAGS`.
 
-V3:
+## Weights
+
+V3, from the [safetensors checkpoint](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3):
 
 ```sh
 pip install safetensors gguf numpy
-python scripts/convert.py   # PP-DocLayoutV3_safetensors/ -> model-f32.gguf
+python scripts/convert.py       # -> model-f32.gguf
 ```
 
-V4:
+V4, from the
+[safetensors checkpoint](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors):
 
 ```sh
-python scripts/convert_v4.py  # PP-DocLayoutV4_safetensors/model.safetensors -> models/PP-DocLayoutV4-f32.gguf
+python scripts/convert_v4.py    # -> models/PP-DocLayoutV4-f32.gguf
 ```
 
-Preprocessing differs: V3 uses bilinear resize to 800×800 + /255; V4 uses OpenCV `INTER_CUBIC` to 800×800 + /255.
+Preprocessing differs: V3 resizes bilinearly to 800×800 and divides by 255, V4 uses
+OpenCV `INTER_CUBIC`. Both take a 3×800×800 CHW RGB tensor.
 
 ## Usage
 
-CLI (input is a raw 3×800×800 CHW float32 RGB tensor, values /255):
+Every entry point takes a raw 3×800×800 float32 RGB tensor, values already divided by 255.
+
+CLI (`build-<cfg>\Release\ppdoclayout.exe`):
 
 ```sh
 ppdoclayout -m model-f32.gguf -i input.bin --ori-h 2339 --ori-w 1654 -o out --backend cuda
 ```
 
-For V4 pass `--thr 0.5`; rows follow `det_fields` (11 floats), and `out/warp.bin`
-holds `[angle, confidence, shear, kx, ky]`:
+`--thr` sets the V4 score threshold. Rows follow `det_fields` (V3: 7 floats, V4: 11), and
+`out/warp.bin` holds `[angle, confidence, shear, kx, ky]`.
 
 C:
 
 ```c
 ppdl_ctx * ctx = ppdl_init("model-f32.gguf", PPDL_BACKEND_CUDA);
 ppdl_result res;
-ppdl_infer(ctx, image_chw, ori_h, ori_w, &res);   // res.dets: 300 x [label, score, x1, y1, x2, y2, order]
+ppdl_infer(ctx, image_chw, 2339, 1654, &res);   // res.dets: label, score, corners, order
 ppdl_free(ctx);
 ```
 
 Rust:
 
 ```rust
-let mut model = ppdoclayout::Model::new("model-f32.gguf", Backend::Cuda)?;
-let out = model.infer(&image_chw, 2339, 1654)?;
-for det in out.detections().filter(|d| d.score > 0.5) { /* ... */ }
+use std::path::Path;
+use ppdoclayout_cuda::{post, Net};
+
+let mut net = Net::new(Path::new("PP-DocLayoutV4-f32.gguf"), 320_000_000)?; // arena floats
+net.forward(&image_chw)?;                                  // 3x800x800 CHW f32, /255
+let out = post::run(&mut net, Path::new(""), 2339, 1654, 0.5, false)?;
+for det in &out.dets { /* det.quad, det.score, det.cls_id, det.order */ }
+// V3 weights instead: let dets: Vec<post::V3Det> = post::run_v3(&mut net, 2339, 1654)?;
+// V3Det carries cls_id, score, x0/y0/x1/y1 and order.
 ```
 
-Full API reference: [docs/API.en.md](docs/API.en.md) ([中文](docs/API.md)).
+`out_dir` in `post::run` is only touched when the last flag is `true`; pass `Path::new("")`
+otherwise.
+
+Full C API reference: [docs/API.en.md](docs/API.en.md) ([中文](docs/API.md)).
 
 ## Performance
 
-800×800 input, single image, steady state (`--bench`, warm graph):
+800×800 input, single image, steady state, warm graph:
 
-| Runtime | V3 latency | V4 latency |
+| Runtime | V3 graph | V4 graph |
 |---|---|---|
-| onnxruntime 1.30 (CPU, 24T) | 300 – 550 ms | ~209 ms |
-| ggml (CPU) | ~1600 ms | ~1450 ms |
-| ggml (CUDA, RTX 5080) | **graph ~12.4 ms / total ~23.0 ms** | **graph ~12.8 ms / total ~13.3 ms** |
+| C++ ggml, CUDA (RTX 5080) | ~12.5 ms | ~12.8 ms |
+| Rust engine, CUDA (RTX 5080) | ~10.5 ms | ~11.9 ms |
+| C++ ggml, CPU (Ryzen 7 9800X3D, 16T) | ~0.90 s | ~1.41 s |
+| Rust engine, CPU (same machine, 16T) | ~0.21 s | ~0.20 s |
 
-V4 is ~1.75× faster end-to-end on CUDA because it has no 300×200×200 mask head;
-the graph itself is ~2% slower. V3 `total` includes mask postprocess; compare
-`graph_ms` when only the network is of interest.
+Graph execution only; end to end adds the host postprocess (V3 pays for the 300 masks).
+The C++ CPU path only reaches 16 threads with `PPDL_CPU_THREADS=16` — it otherwise reads
+`hardware_concurrency()`, which reports 8 on this part. The Rust CPU executor is also ahead
+of ONNX Runtime on the same input (~200 ms against ~206 ms at ORT's default 8 threads).
 
-CUDA notes: `GGML_CUDA_GRAPHS` is forced on for `USE_CUDA` builds (removes
-per-kernel launch overhead of the ~1000-node graph). The 2026-10 perf round
-took the RTX 5080 from ~17.6 ms to ~12.1 ms:
-
-- 1x1 convs run as single cuBLAS GEMMs writing CHW directly, with the bias +
-  activation fused into one follow-up kernel (tagged custom ops)
-- k3 s1 p1 convs run as **Winograd F(4,3)**: input transform → 36-plane
-  batched cuBLAS SGEMM (4x fewer FLOPs than the direct convolution) → output
-  transform fused with bias + activation (tagged custom ops; matrices solved
-  numerically, FP32 tile error ~1e-6, oracle-exact)
-- k2 / k3-s2 convs stay on the coalesced F32 im2col + SGEMM path
-- numerics stay FP32 throughout (TF32 off), so oracle parity is preserved
-
-The remaining wall time is dominated by FP32 GEMM work (~30 TFLOPS ceiling
-with tensor cores unusable under the parity constraint — BF16x9 emulation
-measured at 1.0x on this part).
+Per-runtime details are in the respective READMEs.
 
 ## Correctness
 
-Validated against the Paddle2ONNX export with identical input tensors. Full-corpus run (2026-10): **4261 unique pages from
-37 local PDFs** (EN/ZH papers, slides, formula-dense math books, engineering
-drawings) — every confident detection (score >= 0.3) on every page has an
-identical class, identical relative reading order, a box within 0.14 px and
-mask IoU >= 0.99. Residual cross-backend FP32 divergence is confined to the
-third decimal of individual scores on rare hard queries (max observed 2.6e-3)
-and to rank shuffling among background detections.
+Checked against the Paddle2ONNX export with identical input tensors.
 
-V4 oracle (2026-12): 12 pages, same PNG inputs, Python/PaddleX semantics as
-reference. GGML CPU and CUDA agree on box count, class and reading order for
-all 12 pages; max quad difference 0.001 px and max score difference 5e-6.
-CUDA and CPU differ by at most 0.0006 px on a single page.
+V3, 4,261 pages from 37 PDFs (papers, slides, formula-dense books, engineering drawings):
+every confident detection (score ≥ 0.3) has an identical class, an identical relative
+reading order, a box within 0.14 px and mask IoU ≥ 0.99. Residual FP32 divergence is
+confined to the third decimal of individual scores and to rank shuffling among background
+detections.
 
-2026-10 fix: the reading-order head previously consumed the `dec_norm` output;
-it must consume the final decoder hidden state *before* that norm (as in the
-ONNX graph). Before this fix reading-order ranks diverged from ONNX on most
-pages; they are now exact for all confident detections.
+V4, 12 pages: identical box count, class and reading order on all of them; max quad
+difference 0.001 px, max score difference 5e-6.
+
+The Rust engine's weight paths are checked the same way: `.safetensors` is bit-identical to
+the converted GGUF on all 522 tensors and on all five outputs, `.onnx` stays within
+`rel_l2 ≤ 1.6e-6` (the exporter fused twelve 1×1 branches into their 3×3 neighbours, so the
+two forms cannot be bit-identical).
 
 ## License
 

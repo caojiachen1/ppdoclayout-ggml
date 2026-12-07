@@ -167,19 +167,22 @@ proves nothing here; the comparison has to be interleaved and repeated. The tail
 whatever else is on the desktop stealing a core mid-op, not from this code — a 12-thread
 run and an 8-thread run degrade by the same factor when the machine is busy.
 
-Where the ~176 ms goes (`PPDL_CPU_PROF=1`): backbone 85, FPN/PAN 52, decoder 18, input
-stem/neck 7, warp and ordering 3.5. 133 ms of it is 224 conv layers; the remaining ~43 ms
-is 108 `linear` calls (17, of which the six 13125x256 value projections are 10), concat
-and copies (6), and the attention softmax plus deform/order heads.
+Where the ~176 ms goes (`PPDL_CPU_PROF=1`): backbone 78, FPN/PAN 54, decoder 19, input
+stem/neck 6, warp and ordering 3.5. 130 ms of it is 224 conv layers; the remaining ~43 ms
+is 108 `linear` calls (17, of which the six 13125x256 value projections are 9), concat
+and copies (5), and the attention softmax plus deform/order heads.
 
 The 3x3 kernels reach 836 GFLOPS on the 100x100x256 shape, i.e. 76% of this part's 1.1 T
-MAC/s FP32 ceiling, so the convolution side is done. Three attempts to go past it are
+MAC/s FP32 ceiling, so the convolution side is done. Two things get it there on the shapes
+this net actually uses: an output-channel block that is not full (`st0`'s 48 channels,
+`stem2`'s 32) only carries three or two accumulators instead of four, so the padded lanes
+stop consuming FMAs, and a 1x1 onto a single-column tensor tiles over rows rather than
+columns, sharing one weight load between four rows. Three attempts to go further are
 recorded here so they are not repeated: Winograd F(2x2,3x3) is slower end to end (the
 input/output transforms cost more than the 2.25x MAC saving buys at 256 channels), fusing
 the RepVGG 1x1 branch into the 3x3 kernel doubles the kernel footprint and spills the
 accumulator block out of registers (fpn1 29 -> 40 ms), and a 6-row x 1-column tile with 24
 accumulators wins 10% on an isolated layer but loses end to end: six-row granularity drops a
 100-row layer from 48 tasks to 17, so the tail idles a third of the threads. It would need a
-2D (row x column) split to pay off. Tiling *rows* instead of columns is only a win where the
-tensor has a single column — those projections go through `block4_rows` and run 30% faster.
+2D (row x column) split to pay off.
 

@@ -106,43 +106,66 @@ impl PackedConv {
                     y += 4;
                 }
                 while y < y1 {
-                    self.block1(input, ih, iw, ow, out, y, 0, b);
+                    self.block1::<4>(input, ih, iw, ow, out, y, 0, b);
                     y += 1;
                 }
             }
             return;
         }
         // output-channel block outermost: one 3x3 filter bank stays resident in L2 while the
-        // thread walks its rows, instead of streaming the whole bank once per pixel group
+        // thread walks its rows, instead of streaming the whole bank once per pixel group.
+        // A block that is not full (48 channels, say) only needs three of the four
+        // accumulators, and the padded lanes would otherwise burn a quarter of the FMAs.
         for b in 0..ocb {
-            for y in y0..y1 {
-                let mut x = 0usize;
-                while x + 4 <= ow {
-                    // the 4-wide kernel reads four input columns per tap, so all four
-                    // pixels must sit strictly inside the padded input
-                    let left = (x * self.stride) as isize - self.pad as isize;
-                    let right = ((x + 3) * self.stride + (self.k - 1) * self.dil) as isize - self.pad as isize;
-                    if left >= 0 && right < iw as isize {
-                        self.block4(input, ih, iw, ow, out, y, x, b);
-                        x += 4;
-                    } else {
-                        self.block1(input, ih, iw, ow, out, y, x, b);
-                        x += 1;
-                    }
-                }
-                while x < ow {
-                    self.block1(input, ih, iw, ow, out, y, x, b);
-                    x += 1;
-                }
+            let jn = self.oc.saturating_sub(b * 64).min(64).div_ceil(16);
+            match jn {
+                1 => self.rows_block::<1>(input, ih, iw, ow, out, y0, y1, b),
+                2 => self.rows_block::<2>(input, ih, iw, ow, out, y0, y1, b),
+                3 => self.rows_block::<3>(input, ih, iw, ow, out, y0, y1, b),
+                _ => self.rows_block::<4>(input, ih, iw, ow, out, y0, y1, b),
             }
         }
         let _ = oh;
     }
 
-    /// One pixel, 64 output channels.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows_block<const J: usize>(
+        &self,
+        input: &[f32],
+        ih: usize,
+        iw: usize,
+        ow: usize,
+        out: &mut [f32],
+        y0: usize,
+        y1: usize,
+        b: usize,
+    ) {
+        for y in y0..y1 {
+            let mut x = 0usize;
+            while x + 4 <= ow {
+                // the 4-wide kernel reads four input columns per tap, so all four
+                // pixels must sit strictly inside the padded input
+                let left = (x * self.stride) as isize - self.pad as isize;
+                let right = ((x + 3) * self.stride + (self.k - 1) * self.dil) as isize - self.pad as isize;
+                if left >= 0 && right < iw as isize {
+                    self.block4::<J>(input, ih, iw, ow, out, y, x, b);
+                    x += 4;
+                } else {
+                    self.block1::<J>(input, ih, iw, ow, out, y, x, b);
+                    x += 1;
+                }
+            }
+            while x < ow {
+                self.block1::<J>(input, ih, iw, ow, out, y, x, b);
+                x += 1;
+            }
+        }
+    }
+
+    /// One pixel, J x 16 output channels.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    unsafe fn block1(
+    unsafe fn block1<const J: usize>(
         &self,
         input: &[f32],
         ih: usize,
@@ -154,7 +177,7 @@ impl PackedConv {
         ob: usize,
     ) {
         let ocb = self.oc.div_ceil(64);
-        let mut acc = [_mm512_setzero_ps(); 4];
+        let mut acc = [_mm512_setzero_ps(); J];
         let ybase = y * self.stride;
         let xbase = x * self.stride;
         for ky in 0..self.k {
@@ -172,14 +195,14 @@ impl PackedConv {
                 for c in 0..self.ic {
                     let xv = _mm512_set1_ps(*src.add(c));
                     let wp = wb.add(c * 64);
-                    for j in 0..4 {
+                    for j in 0..J {
                         acc[j] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(j * 16)), acc[j]);
                     }
                 }
             }
         }
         let base = (y * ow + x) * self.oc + ob * 64;
-        for j in 0..4 {
+        for j in 0..J {
             let bias = _mm512_loadu_ps(self.b.as_ptr().add(ob * 64 + j * 16));
             let a = apply_act(_mm512_add_ps(acc[j], bias), self.act);
             let rem = self.oc.saturating_sub(ob * 64 + j * 16);
@@ -229,10 +252,10 @@ impl PackedConv {
         }
     }
 
-    /// Four adjacent pixels, 64 output channels, 16 accumulators.
+    /// Four adjacent pixels, J x 16 output channels, 4J accumulators.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    unsafe fn block4(
+    unsafe fn block4<const J: usize>(
         &self,
         input: &[f32],
         ih: usize,
@@ -244,7 +267,7 @@ impl PackedConv {
         ob: usize,
     ) {
         let ocb = self.oc.div_ceil(64);
-        let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+        let mut acc = [[_mm512_setzero_ps(); J]; 4];
         let ybase = y * self.stride;
         let xbase = x0 * self.stride;
         for ky in 0..self.k {
@@ -262,22 +285,21 @@ impl PackedConv {
                 for c in 0..self.ic {
                     let s = src.add(c);
                     let wp = wb.add(c * 64);
-                    let w0 = _mm512_loadu_ps(wp);
-                    let w1 = _mm512_loadu_ps(wp.add(16));
-                    let w2 = _mm512_loadu_ps(wp.add(32));
-                    let w3 = _mm512_loadu_ps(wp.add(48));
+                    let mut wv = [_mm512_setzero_ps(); J];
+                    for j in 0..J {
+                        wv[j] = _mm512_loadu_ps(wp.add(j * 16));
+                    }
                     for i in 0..4 {
                         let xv = _mm512_set1_ps(*s.add(i * self.stride * self.ic));
-                        acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
-                        acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
-                        acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
-                        acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
+                        for j in 0..J {
+                            acc[i][j] = _mm512_fmadd_ps(xv, wv[j], acc[i][j]);
+                        }
                     }
                 }
             }
         }
         for i in 0..4 {
-            for j in 0..4 {
+            for j in 0..J {
                 let bias = _mm512_loadu_ps(self.b.as_ptr().add(ob * 64 + j * 16));
                 let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
                 let off = (y * ow + x0 + i) * self.oc + ob * 64 + j * 16;
@@ -750,6 +772,29 @@ mod tests {
             }
             println!("act={act:?} worst {worst} at {at:?} got={} want={}", got[(at.0 * ow + at.1) * oc + at.2], want[(at.0 * ow + at.1) * oc + at.2]);
             assert!(worst < 1e-3, "act={act:?} max diff {worst} at {at:?}");
+        }
+    }
+
+    /// Output-channel blocks that are not full drop the padded lanes instead of computing
+    /// them: 48 channels need three accumulators, 20 need two.
+    #[test]
+    fn matches_naive_partial_oc() {
+        let (ih, iw, ic) = (9, 11, 6);
+        for oc in [48usize, 20, 17, 8] {
+            let mut w = vec![0f32; 9 * ic * oc];
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = ((i * 41) % 89) as f32 * 0.01 - 0.4;
+            }
+            let b: Vec<f32> = (0..oc).map(|i| (i % 3) as f32 * 0.1 - 0.2).collect();
+            let input: Vec<f32> = (0..ih * iw * ic).map(|i| ((i * 11) % 79) as f32 * 0.01).collect();
+            let pc = PackedConv::pack(&w, &b, ic, oc, 3, 1, 1, 1, Act::None);
+            let (oh, ow) = pc.out_hw(ih, iw);
+            let mut got = vec![0f32; oh * ow * oc];
+            pc.forward(&input, ih, iw, &mut got, 1);
+            let (want, _, _) = naive(&w, &b, ic, oc, 3, 1, 1, Act::None, &input, ih, iw);
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            println!("oc={oc} worst {worst}");
+            assert!(worst < 1e-3, "oc={oc} max diff {worst}");
         }
     }
 

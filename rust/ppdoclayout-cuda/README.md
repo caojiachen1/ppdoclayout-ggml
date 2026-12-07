@@ -149,20 +149,25 @@ float rounding, the 5 graph outputs differ by at most 2.1e-3 (`rel`), 1.0e-3 (`r
 similarity 1.000000, and `centers` is bit-identical. Nothing is quantised — both sides
 run FP32, so the residual is accumulation order.
 
-### Performance (Ryzen 7 9800X3D, 8C/16T, same input, interleaved runs)
+### Performance (Ryzen 7 9800X3D, 8C/16T, same input, 16 interleaved runs)
 
-| Path | p50 (ms) | min (ms) |
+| Path | min (ms) | p50 (ms) |
 |---|---|---|
-| ONNX Runtime CPU EP, `infer` incl. decode | 202–204 | 199–202 |
-| this crate, CPU executor, `forward` | 176–192 | 171–176 |
-| this crate, `forward` + `post::run_data` | 178–194 | 173–178 |
+| ONNX Runtime CPU EP, `infer` incl. decode | 183–202 | 168–219 |
+| this crate, CPU executor, `forward` | 171–234 | 175–250 |
+| this crate, `forward` + `post::run_data` | 173–236 | 177–252 |
 
-Roughly **12% faster end-to-end than ORT** on the same page, and the two numbers cover the
-same work: ORT's `infer` runs its session and then the same `post.rs` decode. Both sides
-move by ±10 ms run to run because the measurement is on a desktop with other processes
-live, so the comparison has to be interleaved and repeated, never taken from a single run.
+Median across the whole sample set: **203.6 ms for ORT against 184 ms here**, i.e. ~10%
+faster end to end. The two rows cover the same work — ORT's `infer` runs its session and
+then the same `post.rs` decode, which costs 2.0 ms on this part.
 
-Where the 176 ms goes (`PPDL_CPU_PROF=1`): backbone 85, FPN/PAN 52, decoder 18, input
+Both sides move by ±10 ms between runs, and they move *together*: the cleanest samples pair
+169 against 183 (8% ahead), the most contended 184 against 219 (16% ahead). A single run
+proves nothing here; the comparison has to be interleaved and repeated. The tail comes from
+whatever else is on the desktop stealing a core mid-op, not from this code — a 12-thread
+run and an 8-thread run degrade by the same factor when the machine is busy.
+
+Where the ~176 ms goes (`PPDL_CPU_PROF=1`): backbone 85, FPN/PAN 52, decoder 18, input
 stem/neck 7, warp and ordering 3.5. 133 ms of it is 224 conv layers; the remaining ~43 ms
 is 108 `linear` calls (17, of which the six 13125x256 value projections are 10), concat
 and copies (6), and the attention softmax plus deform/order heads.

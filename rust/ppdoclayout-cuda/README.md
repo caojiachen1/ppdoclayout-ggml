@@ -226,6 +226,15 @@ the RepVGG 1x1 branch into the 3x3 kernel doubles the kernel footprint and spill
 accumulator block out of registers (fpn1 29 -> 40 ms), and a 6-row x 1-column y-tile with 24
 accumulators wins 10% on an isolated layer but loses end to end: six-row granularity drops a
 100-row layer from 48 tasks to 17, so the tail idles a third of the threads.
+Prefetching the weight bank 16 input channels ahead (`_mm_prefetch` at `wb + (c+16)*64`) is
+neutral: four paired rounds put the layer at 6.14 ms without it and 6.19 ms with it, so the
+L1/L2 prefetcher already covers that stream. Folding the input broadcast into the FMA
+(`vfmadd231ps zmm, zmm, dword [x]{1to16}`, worth 21% in AMD's DGEMM write-up) does not
+transfer: one broadcast feeds four FMAs here, so folding it would turn one load into four.
+The assembly already folds 565 of 2052 FMAs and leaves the rest in registers on purpose.
+That leaves 24 accumulators + 4 weight vectors + 1 broadcast in 32 zmm registers, which is
+why the ic loop cannot be unrolled and why the layer sits at ~89% of the all-core peak
+(a pure 8x3 GEMM microkernel measures 91% on the same core).
 
 #### `PPDL_CPU_BF16`: 1.55x on the 3x3 layers, not usable
 

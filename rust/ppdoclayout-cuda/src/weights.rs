@@ -13,8 +13,10 @@
 //! * **ONNX** -- the official export. Weights live in `Constant` nodes rather
 //!   than initializers, so they are recovered by walking the graph.
 //!
-//! Inference is bit-identical across the three because every layer ends up in
-//! the same packed bank, built from the same f32 values.
+//! GGUF and safetensors land on bit-identical banks, because both are built
+//! from the same f32 values. The deploy graph is the same graph up to the twelve
+//! bottlenecks Paddle fused into a single 3x3, so its bank matches to ~1e-7
+//! relative there and is identical everywhere else.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -111,6 +113,7 @@ impl Weights {
         mmap: Option<Mmap>,
         arena: Vec<f32>,
     ) -> Self {
+        let version = if version == 0 { infer_version(&tensors) } else { version };
         let index = tensors
             .iter()
             .enumerate()
@@ -125,6 +128,19 @@ impl Weights {
             arena,
         }
     }
+}
+
+/// Which architecture a tensor set belongs to, from names only. Both revisions
+/// share the backbone and the encoder; they differ in the heads.
+fn infer_version(tensors: &[TensorInfo]) -> i32 {
+    let has = |n: &str| tensors.iter().any(|t| t.name == n);
+    if has("dfm.bin_centers") || has("dcls5.weight") || has("ebbox.0.weight") {
+        return 4;
+    }
+    if has("bbox_head.0.weight") || has("order5.weight") || has("mh0.0.weight") {
+        return 3;
+    }
+    4
 }
 
 // ---------------------------------------------------------------------------
@@ -152,11 +168,11 @@ impl Weights {
     fn from_gguf(mmap: Mmap) -> Result<Self> {
         let b = &mmap[..];
         let mut p = 4;
-        let ver = rd_u32(b, &mut p);
+        let _ver = rd_u32(b, &mut p);
         let n_tensors = rd_u64(b, &mut p) as usize;
         let n_kv = rd_u64(b, &mut p) as usize;
 
-        let mut version = if ver >= 3 { 4 } else { 3 };
+        let mut version = 0;
         let mut s2r_a = 1.0f32;
         for _ in 0..n_kv {
             let key = rd_str(b, &mut p)?;
@@ -407,24 +423,79 @@ const RENAMES: &[(&str, &str)] = &[
 
 const SKIP_PREFIX: &str = "model.denoising_class_embed";
 
-fn renames() -> &'static Vec<(Regex, String)> {
-    static TABLE: OnceLock<Vec<(Regex, String)>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        RENAMES
-            .iter()
-            .map(|(p, r)| (Regex::new(p).expect("rename pattern"), r.to_string()))
-            .collect()
-    })
+/// The V3 checkpoint spells several heads differently (`order5` vs `ord5`,
+/// `bbox_head` vs `ebbox`, one 128-wide `gp` vs split `gp.q`/`gp.k`), so it gets
+/// its own table. It is shared with `scripts/convert.py`, which is what built
+/// the V3 gguf, so the two cannot drift.
+const RENAMES_V3: &str = include_str!("renames_v3.tsv");
+
+/// Module paths only one revision's checkpoint has. Used to pick the table
+/// before any name is rewritten.
+const V3_ONLY: &[&str] = &[
+    "model.encoder.encoder_mask_lateral",
+    "model.encoder.mask_feature_head",
+    "model.encoder.encoder_mask_output",
+    "model.mask_query_head",
+    "model.encoder.enc_bbox_head",
+];
+const V4_ONLY: &[&str] = &[
+    "model.deform_head",
+    "model.s2r_fusion",
+    "model.decoder_roor_",
+    "model.decoder.class_embed",
+    "model.decoder.bbox_embed",
+];
+
+fn renames(version: i32) -> &'static Vec<(Regex, String)> {
+    static V4: OnceLock<Vec<(Regex, String)>> = OnceLock::new();
+    static V3: OnceLock<Vec<(Regex, String)>> = OnceLock::new();
+    if version == 3 {
+        V3.get_or_init(|| {
+            RENAMES_V3
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| {
+                    let (p, r) = l.split_once('\t').expect("pattern and replacement");
+                    (Regex::new(p).expect("rename pattern"), r.to_string())
+                })
+                .collect()
+        })
+    } else {
+        V4.get_or_init(|| {
+            RENAMES
+                .iter()
+                .map(|(p, r)| (Regex::new(p).expect("rename pattern"), r.to_string()))
+                .collect()
+        })
+    }
 }
 
 /// PyTorch module path -> the short name the engine looks tensors up by.
-fn rename(prefix: &str) -> Option<String> {
-    for (re, rep) in renames() {
+fn rename(prefix: &str, version: i32) -> Option<String> {
+    for (re, rep) in renames(version) {
         if re.is_match(prefix) {
             return Some(re.replace(prefix, rep.as_str()).into_owned());
         }
     }
     None
+}
+
+/// Which checkpoint a set of raw module paths came from.
+fn probe_checkpoint<'a>(keys: impl Iterator<Item = &'a String>) -> i32 {
+    let mut v3 = false;
+    for k in keys {
+        if V3_ONLY.iter().any(|p| k.starts_with(p)) {
+            v3 = true;
+        } else if V4_ONLY.iter().any(|p| k.starts_with(p)) {
+            return 4;
+        }
+    }
+    if v3 {
+        3
+    } else {
+        4
+    }
 }
 
 const BN_EPS: f64 = 1e-5;
@@ -497,6 +568,12 @@ impl Weights {
         let mut folded: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
         let mut consumed: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+        // Which revision the names belong to has to be settled before any of
+        // them is rewritten, because the two checkpoints map several modules to
+        // different engine names.
+        let version = probe_checkpoint(raw.keys());
+        let ren = |prefix: &str| rename(prefix, version);
+
         let mut prefixes: Vec<&String> = modules.keys().collect();
         prefixes.sort();
         for prefix in prefixes {
@@ -508,7 +585,7 @@ impl Weights {
                 bail!("batch norm without a convolution: {prefix}");
             };
             let conv_leaves = &modules[&conv];
-            let short = rename(&unit)
+            let short = ren(&unit)
                 .ok_or_else(|| anyhow::anyhow!("no rename rule for: {unit}"))?;
             let w = raw
                 .get(&conv_leaves["weight"])
@@ -561,7 +638,7 @@ impl Weights {
             let Some((prefix, leaf)) = name.rsplit_once('.') else {
                 bail!("tensor without a module path: {name}");
             };
-            let short = rename(prefix)
+            let short = ren(prefix)
                 .ok_or_else(|| anyhow::anyhow!("no rename rule for: {prefix}"))?;
             let e = &raw[name];
             let vals = f32s(b, e)?;
@@ -586,7 +663,7 @@ impl Weights {
                 offset,
             });
         }
-        Ok(Self::build(tensors, 4, 1.0, None, arena))
+        Ok(Self::build(tensors, version, 1.0, None, arena))
     }
 }
 

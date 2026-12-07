@@ -80,7 +80,7 @@ fn main() -> Result<()> {
         write_f32(&out.join("warp.bin"), &o.warp)?;
         write_f32(&out.join("centers.bin"), &net.warp_centers)?;
     } else {
-        let mut net = Net::new(&model, 280_000_000)?;
+        let mut net = Net::new(&model, 320_000_000)?;
         net.dump = std::env::var("PPDL_RS_DUMP_DIR").is_ok();
         net.capture_graph(&img)?;
         net.eng.sync()?;
@@ -90,18 +90,20 @@ fn main() -> Result<()> {
             println!("layers -> {d}");
         }
         let o = net.last;
+        let v3 = net.version == 3;
         macro_rules! dump {
             ($off:expr, $name:expr) => {{
                 let n = match $name {
                     "logits" => 300 * 25,
-                    "boxes" => 300 * 10,
+                    "boxes" => 300 * if v3 { 4 } else { 10 },
                     "rel" => 300 * 300,
-                    "roor" => 300 * 300,
+                    "roor" => if v3 { 0 } else { 300 * 300 },
                     _ => 0,
                 };
-                let v = net.eng.arena_view($off, n)?;
-                let mut buf = vec![0f32; n];
+                let v = net.eng.arena_view($off, n.max(1))?;
+                let mut buf = vec![0f32; n.max(1)];
                 net.eng.download_view(&v, &mut buf)?;
+                buf.truncate(n);
                 write_f32(&out.join(format!("{}.bin", $name)), &buf)?;
             }};
         }
@@ -109,13 +111,16 @@ fn main() -> Result<()> {
         dump!(o.boxes, "boxes");
         dump!(o.rel, "rel");
         dump!(o.roor, "roor");
-        // warp: 2500 spatial positions x 89 channels, as in `post::run`.
-        let n = 2500 * 89;
-        let v = net.eng.arena_view(o.warp, n)?;
-        let mut buf = vec![0f32; n];
-        net.eng.download_view(&v, &mut buf)?;
-        write_f32(&out.join("warp.bin"), &buf)?;
+        if !v3 {
+            // warp: 2500 spatial positions x 89 channels, as in `post::run`.
+            let n = 2500 * 89;
+            let v = net.eng.arena_view(o.warp, n)?;
+            let mut buf = vec![0f32; n];
+            net.eng.download_view(&v, &mut buf)?;
+            write_f32(&out.join("warp.bin"), &buf)?;
+        }
         write_f32(&out.join("centers.bin"), &net.warp_centers)?;
     }
     Ok(())
 }
+

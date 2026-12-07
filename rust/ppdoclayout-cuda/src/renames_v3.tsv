@@ -1,0 +1,55 @@
+# PyTorch module path (regex) -> engine name, for the V3 checkpoint.
+#
+# scripts/convert.py folded the official safetensors with this table and the
+# loader in weights.rs replays it, so both read the same file rather than
+# keeping two copies in step.
+
+^model\.backbone\.model\.embedder\.(stem[1234ab]+)$	${1}
+^model\.backbone\.model\.encoder\.stages\.(\d)\.downsample$	st${1}.ds
+^model\.backbone\.model\.encoder\.stages\.(\d)\.blocks\.(\d)\.layers\.(\d)\.conv1$	st${1}.b${2}.l${3}.c1
+^model\.backbone\.model\.encoder\.stages\.(\d)\.blocks\.(\d)\.layers\.(\d)\.conv2$	st${1}.b${2}.l${3}.c2
+^model\.backbone\.model\.encoder\.stages\.(\d)\.blocks\.(\d)\.layers\.(\d)$	st${1}.b${2}.l${3}
+^model\.backbone\.model\.encoder\.stages\.(\d)\.blocks\.(\d)\.aggregation\.(\d)$	st${1}.b${2}.agg${3}
+^model\.encoder_input_proj\.(\d)$	enc_in${1}
+^model\.decoder_input_proj\.(\d)$	dec_in${1}
+^model\.encoder\.encoder\.0\.layers\.0\.self_attn\.q_proj$	aifi.q
+^model\.encoder\.encoder\.0\.layers\.0\.self_attn\.k_proj$	aifi.k
+^model\.encoder\.encoder\.0\.layers\.0\.self_attn\.v_proj$	aifi.v
+^model\.encoder\.encoder\.0\.layers\.0\.self_attn\.out_proj$	aifi.o
+^model\.encoder\.encoder\.0\.layers\.0\.self_attn_layer_norm$	aifi.ln1
+^model\.encoder\.encoder\.0\.layers\.0\.final_layer_norm$	aifi.ln2
+^model\.encoder\.encoder\.0\.layers\.0\.fc1$	aifi.fc1
+^model\.encoder\.encoder\.0\.layers\.0\.fc2$	aifi.fc2
+^model\.encoder\.lateral_convs\.(\d)$	lat${1}
+^model\.encoder\.fpn_blocks\.(\d)\.bottlenecks\.(\d)\.conv([12])$	fpn${1}.bn${2}.c${3}
+^model\.encoder\.fpn_blocks\.(\d)\.conv([123])$	fpn${1}.c${2}
+^model\.encoder\.downsample_convs\.(\d)$	pand${1}
+^model\.encoder\.pan_blocks\.(\d)\.bottlenecks\.(\d)\.conv([12])$	pan${1}.bn${2}.c${3}
+^model\.encoder\.pan_blocks\.(\d)\.conv([123])$	pan${1}.c${2}
+^model\.encoder\.mask_feature_head\.scale_heads\.(\d)\.layers\.(\d)$	mh${1}.${2}
+^model\.encoder\.mask_feature_head\.output_conv$	mh.out
+^model\.encoder\.encoder_mask_lateral$	mlat
+^model\.encoder\.encoder_mask_output\.base_conv$	mout.base
+^model\.encoder\.encoder_mask_output\.conv$	mout.conv
+^model\.enc_output\.0$	enc_out.l
+^model\.enc_output\.1$	enc_out.ln
+^model\.enc_score_head$	score_head
+^model\.enc_bbox_head\.layers\.(\d)$	bbox_head.${1}
+^model\.decoder\.layers\.(\d)\.self_attn\.q_proj$	dec${1}.sa.q
+^model\.decoder\.layers\.(\d)\.self_attn\.k_proj$	dec${1}.sa.k
+^model\.decoder\.layers\.(\d)\.self_attn\.v_proj$	dec${1}.sa.v
+^model\.decoder\.layers\.(\d)\.self_attn\.out_proj$	dec${1}.sa.o
+^model\.decoder\.layers\.(\d)\.self_attn_layer_norm$	dec${1}.ln1
+^model\.decoder\.layers\.(\d)\.encoder_attn\.sampling_offsets$	dec${1}.ca.so
+^model\.decoder\.layers\.(\d)\.encoder_attn\.attention_weights$	dec${1}.ca.aw
+^model\.decoder\.layers\.(\d)\.encoder_attn\.value_proj$	dec${1}.ca.vp
+^model\.decoder\.layers\.(\d)\.encoder_attn\.output_proj$	dec${1}.ca.op
+^model\.decoder\.layers\.(\d)\.encoder_attn_layer_norm$	dec${1}.ln2
+^model\.decoder\.layers\.(\d)\.final_layer_norm$	dec${1}.ln3
+^model\.decoder\.layers\.(\d)\.fc1$	dec${1}.fc1
+^model\.decoder\.layers\.(\d)\.fc2$	dec${1}.fc2
+^model\.decoder\.query_pos_head\.layers\.(\d)$	qpos.${1}
+^model\.decoder_norm$	dec_norm
+^model\.decoder_order_head\.(\d)$	order${1}
+^model\.decoder_global_pointer\.dense$	gp
+^model\.mask_query_head\.layers\.(\d)$	mq.${1}

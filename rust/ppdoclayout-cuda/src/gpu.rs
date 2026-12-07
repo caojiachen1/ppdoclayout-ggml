@@ -87,6 +87,7 @@ impl Engine {
             "k_pool2", "k_concat2", "k_gather", "k_topk", "k_wg_input", "k_wg_output",
             "k_pad_rb", "k_im2col_s2", "k_im2col_s1", "k_im2col_d", "k_dw5t", "k_dw5v",
             "k_attn", "k_attn2", "k_deform", "k_rel_dir", "k_adj", "k_s2r_finalize", "k_roor",
+            "k_up_bilinear", "k_mask_box", "k_split_gp",
             "k_cv3s2p1_relu", "k_cv2s1p0_relu", "k_cv3s2p1_silu", "k_cv3s1p1_d2_relu",
             "k_cv3s1p1_d4_relu", "k_cv3s1p1_d1_none", "k_dw3s2p1_none", "k_dw5s1p2_relu",
         ] {

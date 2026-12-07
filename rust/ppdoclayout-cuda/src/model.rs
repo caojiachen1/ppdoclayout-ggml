@@ -58,6 +58,8 @@ pub struct Net {
     pub input: CudaSlice<f32>,
     scratch_dt: usize,
     scratch_yt: usize,
+    dt_cap: usize,
+    yt_cap: usize,
     arena_base: usize,
     pub last: Outputs,
     pub dump: bool,
@@ -85,9 +87,10 @@ fn up_tensor(keep: &mut Vec<CudaSlice<f32>>, eng: &Engine, v: &[f32]) -> Result<
 impl Net {
     pub fn new(model_path: &std::path::Path, arena_floats: usize) -> Result<Self> {
         let g = Weights::open(model_path)?;
-        if g.version != 4 {
-            bail!("native engine currently supports V4 only (gguf says v{})", g.version);
+        if g.version != 3 && g.version != 4 {
+            bail!("unsupported model revision {}", g.version);
         }
+        let v3 = g.version == 3;
         let mut eng = Engine::new(arena_floats)?;
         let mut keep: Vec<CudaSlice<f32>> = Vec::new();
         let mut convs: HashMap<String, ConvW> = HashMap::new();
@@ -144,10 +147,22 @@ impl Net {
         s("dec_in0", 1, 1, 0, 1);
         s("dec_in1", 1, 1, 0, 1);
         s("dec_in2", 1, 1, 0, 1);
-        s("dfm.0", 3, 1, 1, 1);
-        s("dfm.2", 3, 1, 2, 2);
-        s("dfm.4", 3, 1, 4, 4);
-        s("dfm.6", 1, 1, 0, 1);
+        if v3 {
+            // mask feature head (V3 only): three pyramid taps -> 100x100x64
+            s("mh0.0", 3, 1, 1, 1);
+            s("mh1.0", 3, 1, 1, 1);
+            s("mh2.0", 3, 1, 1, 1);
+            s("mh2.2", 3, 1, 1, 1);
+            s("mh.out", 3, 1, 1, 1);
+            s("mlat", 3, 1, 1, 1);
+            s("mout.base", 3, 1, 1, 1);
+            s("mout.conv", 1, 1, 0, 1);
+        } else {
+            s("dfm.0", 3, 1, 1, 1);
+            s("dfm.2", 3, 1, 2, 2);
+            s("dfm.4", 3, 1, 4, 4);
+            s("dfm.6", 1, 1, 0, 1);
+        }
 
         for (name, k, st, pad, dil) in &specs {
             let wn = format!("{name}.weight");
@@ -239,7 +254,7 @@ impl Net {
                 continue;
             }
             let name = t.name.trim_end_matches(".weight");
-            if !name.contains(".ln") {
+            if !(name.contains(".ln") || name.ends_with("_norm")) {
                 continue;
             }
             let w = up_tensor(&mut keep, &eng, g.f32(&t.name)?)?;
@@ -311,16 +326,20 @@ impl Net {
         }
         let coord_p = up_tensor(&mut keep, &eng, &coord)?;
 
-        let warp_centers = g.f32("dfm.bin_centers")?.to_vec();
+        let warp_centers = if v3 { Vec::new() } else { g.f32("dfm.bin_centers")?.to_vec() };
         let input = eng.stream.alloc_zeros::<f32>(3 * IMG * IMG)?;
 
-        let scratch_dt = eng.alloc(8_000_000);
-        let scratch_yt = eng.alloc(8_000_000);
+        let wg_ch = convs.values().filter(|w| w.k == 3 && w.s == 1 && w.pad == 1).map(|w| w.ic.max(w.oc)).max().unwrap_or(64).clamp(64, 512);
+        let wg_n = 36 * 2500 * wg_ch;
+        let scratch_dt = eng.alloc(wg_n);
+        let scratch_yt = eng.alloc(wg_n);
+        let (dt_cap, yt_cap) = (wg_n, wg_n);
         let arena_base = eng.used;
 
         Ok(Net {
             eng, convs, lns, keep, version: g.version, s2r_a: g.s2r_a, pos: pos_p, valid: valid_p,
             anchor: anchor_p, coord: coord_p, warp_centers, input, scratch_dt, scratch_yt,
+            dt_cap, yt_cap,
             arena_base, last: Outputs::default(),
             dump: std::env::var("PPDL_RS_DUMP").is_ok(),
             prof: std::env::var("PPDL_RS_PROF").is_ok(),
@@ -440,12 +459,26 @@ impl Net {
         })
     }
 
+    /// Winograd scratch is sized in `load()` from the widest 3x3/s1/p1
+    /// convolution in the model. It must never grow here: re-allocating from the
+    /// arena after the graph is captured would move the buffers the recorded
+    /// kernels point at, so an undersized request is a load-time bug.
+    fn wg_scratch(&mut self, need_dt: usize, need_yt: usize) -> Result<(usize, usize)> {
+        if need_dt > self.dt_cap || need_yt > self.yt_cap {
+            anyhow::bail!(
+                "winograd scratch is {}/{} floats but this layer needs {need_dt}/{need_yt}",
+                self.dt_cap,
+                self.yt_cap
+            );
+        }
+        Ok((self.scratch_dt, self.scratch_yt))
+    }
+
     fn winograd(&mut self, x: usize, w: &ConvW, ow: usize, oh: usize, act: i32) -> Result<usize> {
         let tw = (ow + 3) / 4;
         let th = (oh + 3) / 4;
         let t = tw * th;
-        let dt = self.scratch_dt;
-        let yt = self.scratch_yt;
+        let (dt, yt) = self.wg_scratch(36 * t * w.ic, 36 * t * w.oc)?;
         klaunch!(self.eng, "k_wg_input", (((t * w.ic + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
                  self.p(x), self.p(dt), ow as i32, oh as i32, w.ic as i32, tw as i32, th as i32)?;
         self.eng.gemm_planes(
@@ -620,6 +653,29 @@ impl Net {
         Ok(o)
     }
 
+    fn up_bilinear2(&mut self, x: usize, h: usize, w: usize, c: usize) -> Result<usize> {
+        let o = self.a((h * 2) * (w * 2) * c);
+        let n = h * 2 * w * 2 * c;
+        klaunch!(self.eng, "k_up_bilinear", (((n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
+                 self.p(x), self.p(o), h as i32, w as i32, c as i32)?;
+        Ok(o)
+    }
+
+    fn dup(&mut self, x: usize, n: usize) -> Result<usize> {
+        let o = self.a(n);
+        klaunch!(self.eng, "k_copy", (((n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
+                 self.p(x), self.p(o), n as u64)?;
+        Ok(o)
+    }
+
+    /// V3 mask logits -> box: one block per query, fused gemm over the 200x200 grid.
+    fn mask_box(&mut self, mfeat: usize, mq: usize) -> Result<usize> {
+        let o = self.a(NQ * 4);
+        klaunch!(self.eng, "k_mask_box", (NQ as u32, 1, 1), (256, 1, 1), 0,
+                 self.p(mfeat), self.p(mq), self.p(o), NQ as i32)?;
+        Ok(o)
+    }
+
     fn mlp3(&mut self, x: usize, pfx: &str, m: usize) -> Result<usize> {
         let a = self.linear(x, &format!("{pfx}.0"), m, ACT_RELU)?;
         let b = self.linear(a, &format!("{pfx}.1"), m, ACT_RELU)?;
@@ -761,6 +817,9 @@ impl Net {
     }
 
     pub fn forward(&mut self, image_chw: &[f32]) -> Result<()> {
+        let v3 = self.version == 3;
+        // ref width: 4 numbers (cx, cy, w, h) for V3, 10 quad coordinates for V4
+        let refw: usize = if v3 { 4 } else { 10 };
         self.eng.tail_fp32.set(false);
         self.stopped = false;        if self.prof { self.prof_items.clear(); self.prof_t = std::time::Instant::now(); }
         if self.eng.prof { self.eng.ev.clear(); }
@@ -878,6 +937,37 @@ impl Net {
         self.mark("encoder");
         if self.stop.as_deref() == Some("encoder") { return Ok(()); }
 
+        // ---- V3 mask feature head, on [f8, n16, n32] fused with st0
+        let mut mfeat = 0usize;
+        if v3 {
+            let h0 = self.conv("mh0.0", f8, 100, 100, ACT_SILU)?;
+            self.rec("vh0", h0, 100, 100, 64);
+            let h1 = self.conv("mh1.0", n16, 50, 50, ACT_SILU)?;
+            self.rec("vh1", h1, 50, 50, 64);
+            let h1 = self.up_bilinear2(h1, 50, 50, 64)?;
+            let h2 = self.conv("mh2.0", n32, 25, 25, ACT_SILU)?;
+            self.rec("vh2", h2, 25, 25, 64);
+            let h2 = self.up_bilinear2(h2, 25, 25, 64)?;
+            let h2 = self.conv("mh2.2", h2, 50, 50, ACT_SILU)?;
+            self.rec("vh2b", h2, 50, 50, 64);
+            let h2 = self.up_bilinear2(h2, 50, 50, 64)?;
+            self.rec("vh2c", h2, 100, 100, 64);
+            let mf = self.add_out(h0, h1, 100 * 100 * 64)?;
+            let mf = self.add_out(mf, h2, 100 * 100 * 64)?;
+            self.rec("vmfsum", mf, 100, 100, 64);
+            let mf = self.conv("mh.out", mf, 100, 100, ACT_SILU)?;
+            self.rec("vmfout", mf, 100, 100, 64);
+            let mf = self.up_bilinear2(mf, 100, 100, 64)?;
+            self.rec("vmfup", mf, 200, 200, 64);
+            let mlat = self.conv("mlat", st0, 200, 200, ACT_SILU)?;
+            self.rec("vmlat", mlat, 200, 200, 64);
+            let mf = self.add_out(mf, mlat, 200 * 200 * 64)?;
+            let mf = self.conv("mout.base", mf, 200, 200, ACT_SILU)?;
+            mfeat = self.conv("mout.conv", mf, 200, 200, ACT_NONE)?;
+            self.rec("mask_feat", mfeat, 200, 200, 32);
+            self.mark("mfeat");
+        }
+
         // ---- decoder input sequence
         let source = self.a(NTOK * DM);
         if self.eng.tf32 == 3 { self.eng.tail_fp32.set(true); }
@@ -907,17 +997,39 @@ impl Net {
         klaunch!(self.eng, "k_gather", (NQ as u32, 1, 1), (256, 1, 1), 0,
                  self.p(om), self.p(idx), self.p(target), NQ as i32, DM as i32)?;
 
-        let eref0 = self.mlp3(target, "ebbox", NQ)?;
-        self.rec("eref0", eref0, NQ, 1, 10);
-        let anch = self.a(NQ * 10);
-        klaunch!(self.eng, "k_gather", (NQ as u32, 1, 1), (32, 1, 1), 0,
-                 self.anchor, self.p(idx), self.p(anch), NQ as i32, 10i32)?;
-        self.rec("anch", anch, NQ, 1, 10);
-        let eref = self.add_out_ptr(eref0, self.p(anch), NQ * 10)?;
-        let refr = eref;
-        klaunch!(self.eng, "k_sigmoid", (((NQ * 10) / 256 + 1) as u32, 1, 1), (256, 1, 1), 0,
-                 self.p(refr), (NQ * 10) as u64)?;
-        self.rec("ref0", refr, NQ, 1, 10);
+        let refr = if v3 {
+            // enhanced reference straight from the encoder masks
+            let outq0 = self.dup(target, NQ * DM)?;
+            self.ln_inplace(outq0, NQ, "dec_norm")?;
+            let mq0 = self.mlp3(outq0, "mq", NQ)?;
+            self.rec("mq0", mq0, NQ, 1, 32);
+            let refu = self.mask_box(mfeat, mq0)?;
+            if self.dump {
+                let pix = 200 * 200;
+                let encm = self.a(pix * NQ);
+                self.eng.gemm_kq(NQ as i32, pix as i32, 32, self.p(mq0), self.p(mfeat), self.p(encm))?;
+                self.rec("enc_masks", encm, pix, NQ, 1);
+            }
+            let snap = self.dup(refu, NQ * 4)?;
+            self.rec("init_ref_unact", snap, NQ, 1, 4);
+            let n = NQ * 4;
+            klaunch!(self.eng, "k_sigmoid", (((n / 256) + 1) as u32, 1, 1), (256, 1, 1), 0,
+                     self.p(refu), n as u64)?;
+            self.rec("ref0", refu, NQ, 1, 4);
+            refu
+        } else {
+            let eref0 = self.mlp3(target, "ebbox", NQ)?;
+            self.rec("eref0", eref0, NQ, 1, 10);
+            let anch = self.a(NQ * 10);
+            klaunch!(self.eng, "k_gather", (NQ as u32, 1, 1), (32, 1, 1), 0,
+                     self.anchor, self.p(idx), self.p(anch), NQ as i32, 10i32)?;
+            self.rec("anch", anch, NQ, 1, 10);
+            let eref = self.add_out_ptr(eref0, self.p(anch), NQ * 10)?;
+            klaunch!(self.eng, "k_sigmoid", (((NQ * 10) / 256 + 1) as u32, 1, 1), (256, 1, 1), 0,
+                     self.p(eref), (NQ * 10) as u64)?;
+            self.rec("ref0", eref, NQ, 1, 10);
+            eref
+        };
         self.rec("target", target, NQ, 1, DM);
         self.mark("seq");
         if self.stop.as_deref() == Some("seq") { return Ok(()); }
@@ -943,7 +1055,7 @@ impl Net {
             let aw = self.linear(z, &format!("{dp}.ca.aw"), NQ, ACT_NONE)?;
             let ca0 = self.a(NQ * DM);
             klaunch!(self.eng, "k_deform", (NQ as u32, 1, 1), (256, 1, 1), 0,
-                     self.p(value), self.p(offs), self.p(aw), self.p(refr), self.p(ca0), NQ as i32)?;
+                     self.p(value), self.p(offs), self.p(aw), self.p(refr), self.p(ca0), NQ as i32, refw as i32)?;
             self.mark(&format!("{dp}.dfm"));
             let ca = self.linear(ca0, &format!("{dp}.ca.op"), NQ, ACT_NONE)?;
             if i == 0 { self.rec("ca00", ca0, NQ, 1, DM); }
@@ -959,18 +1071,49 @@ impl Net {
             self.ln_inplace(x3, NQ, &format!("{dp}.ln3"))?;
             x = x3;
 
-            let delta = self.mlp3(x, &format!("dbbox{i}"), NQ)?;
-            klaunch!(self.eng, "k_ref_update", (((NQ * 10 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
-                     self.p(refr), self.p(delta), (NQ * 10) as u64)?;
+            let delta = if v3 {
+                self.mlp3(x, "bbox_head", NQ)?
+            } else {
+                self.mlp3(x, &format!("dbbox{i}"), NQ)?
+            };
+            let nref = NQ * refw;
+            klaunch!(self.eng, "k_ref_update", (((nref + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
+                     self.p(refr), self.p(delta), nref as u64)?;
             let stag = format!("dec{i}");
+            self.rec(&format!("hidden{i}"), x, NQ, 1, DM);
             self.rec(&stag, x, NQ, 1, DM);
             self.mark(&stag);
             if self.stop.as_deref() == Some(stag.as_str()) { return Ok(()); }
         }
 
-        let logits = self.linear(x, "dcls5", NQ, ACT_NONE)?;
+        let outq = if v3 {
+            let o = self.dup(x, NQ * DM)?;
+            self.ln_inplace(o, NQ, "dec_norm")?;
+            o
+        } else {
+            x
+        };
+        let logits = self.linear(outq, if v3 { "score_head" } else { "dcls5" }, NQ, ACT_NONE)?;
         self.eng.tail_fp32.set(true);
         self.rec("logits", logits, NQ, 1, NC);
+
+        if v3 {
+            // single global pointer: [q | k] halves of one 128-wide projection
+            let oh = self.linear(x, "order5", NQ, ACT_NONE)?;
+            let gp = self.linear(oh, "gp", NQ, ACT_NONE)?;
+            let qv = self.a(NQ * 64);
+            let kv = self.a(NQ * 64);
+            klaunch!(self.eng, "k_split_gp", (((NQ * 64 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
+                     self.p(gp), self.p(qv), self.p(kv), NQ as i32)?;
+            let order = self.a(NQ * NQ);
+            self.eng.gemm_kq(NQ as i32, NQ as i32, 64, self.p(kv), self.p(qv), self.p(order))?;
+            let n = NQ * NQ;
+            klaunch!(self.eng, "k_scale", (((n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
+                     self.p(order), 0.125f32, n as u64)?;
+            self.rec("order", order, NQ, NQ, 1);
+            self.mark("order");
+            return self.finish(logits, refr, order, 0, 0);
+        }
 
         // order heads
         let oh = self.linear(x, "ord5", NQ, ACT_NONE)?;
@@ -1018,6 +1161,16 @@ impl Net {
         self.mark("warp");
 
         self.last = Outputs { logits, boxes: refr, rel, roor, warp };
+        self.finish_prof()?;
+        Ok(())
+    }
+
+    fn finish(&mut self, logits: usize, boxes: usize, rel: usize, roor: usize, warp: usize) -> Result<()> {
+        self.last = Outputs { logits, boxes, rel, roor, warp };
+        self.finish_prof()
+    }
+
+    fn finish_prof(&mut self) -> Result<()> {
         if std::env::var("PPDL_RS_PROF").is_ok() {
             let used = self.eng.used - self.arena_base;
             eprintln!("[ppdl] arena used {} floats ({:.0} MB) of {:.0} MB",
@@ -1026,3 +1179,5 @@ impl Net {
         Ok(())
     }
 }
+
+

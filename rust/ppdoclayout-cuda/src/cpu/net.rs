@@ -148,6 +148,7 @@ pub struct CpuNet {
     coord: Vec<f32>,
     pub warp_centers: Vec<f32>,
     pub s2r_a: f32,
+    pub version: i32,
 }
 
 /// name, kernel, stride, pad, dilation, activation
@@ -210,6 +211,11 @@ fn specs() -> Vec<Spec> {
     push!("dfm.2", 3, 1, 2, 2, Act::Relu);
     push!("dfm.4", 3, 1, 4, 4, Act::Relu);
     push!("dfm.6", 1, 1, 0, 1, Act::None);
+    // V3 mask feature head (absent from V4 checkpoints, skipped when missing)
+    for p in ["mh0.0", "mh1.0", "mh2.0", "mh2.2", "mh.out", "mlat", "mout.base"] {
+        push!(p, 3, 1, 1, 1, Act::Silu);
+    }
+    push!("mout.conv", 1, 1, 0, 1, Act::None);
     v
 }
 
@@ -225,9 +231,10 @@ impl CpuNet {
              Build with RUSTFLAGS=\"-C target-cpu=native\"."
         );
         let g = Weights::open(path)?;
-        if g.version != 4 {
-            bail!("CPU engine supports V4 only (gguf says v{})", g.version);
+        if g.version != 3 && g.version != 4 {
+            bail!("CPU engine supports V3 and V4 (gguf says v{})", g.version);
         }
+        let v3 = g.version == 3;
 
         let mut convs = HashMap::new();
         let mut dws = HashMap::new();
@@ -282,7 +289,7 @@ impl CpuNet {
                 continue;
             }
             let name = t.name.trim_end_matches(".weight");
-            if !name.contains(".ln") {
+            if !name.contains(".ln") && !name.ends_with("_norm") {
                 continue;
             }
             lns.insert(
@@ -361,8 +368,9 @@ impl CpuNet {
             valid,
             anchor,
             coord,
-            warp_centers: g.f32("dfm.bin_centers")?.to_vec(),
+            warp_centers: if v3 { Vec::new() } else { g.f32("dfm.bin_centers")?.to_vec() },
             s2r_a: g.s2r_a,
+            version: g.version,
         })
     }
 
@@ -767,7 +775,7 @@ impl CpuNet {
         Tensor::from_vec(t, 1, DM, out)
     }
 
-    unsafe fn deform(&self, val: &Tensor, off: &Tensor, aw: &Tensor, r: &Tensor) -> Tensor {
+    unsafe fn deform(&self, val: &Tensor, off: &Tensor, aw: &Tensor, r: &Tensor, rd: usize) -> Tensor {
         const LVL_W: [usize; 3] = [100, 50, 25];
         const LVL_START: [usize; 3] = [0, 10000, 12500];
         let mut out = vec![0f32; NQ * DM];
@@ -782,10 +790,9 @@ impl CpuNet {
         super::pool::run_chunked(NQ, |q0, q1| unsafe {
             let out = std::slice::from_raw_parts_mut(op as *mut f32, NQ * DM);
             for q in q0..q1 {
-            let rq = &r.data[q * 10..q * 10 + 10];
+            let rq = &r.data[q * rd..q * rd + rd];
             let (cx, cy) = (rq[0], rq[1]);
-            let w = quad(rq, 2);
-            let hh = quad(rq, 3);
+            let (w, hh) = if rd == 4 { (rq[2], rq[3]) } else { (quad(rq, 2), quad(rq, 3)) };
             for h in 0..NHEAD {
                 let a = &aw.data[q * 96 + h * 12..q * 96 + h * 12 + 12];
                 let amax = a.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -855,6 +862,7 @@ impl CpuNet {
     // ---------------------------------------------------------------- forward
 
     pub fn forward(&self, img_chw: &[f32]) -> Result<Outputs> {
+        let v3 = self.version == 3;
         let prof = self.prof();
         let mut lap = std::time::Instant::now();
         let mut conv_lap = conv_ns();
@@ -932,6 +940,24 @@ impl CpuNet {
         lap!("  pan1");
         lap!("fpn_pan");
 
+        // V3 mask feature head: fuse [f8, n16, n32] with the stage-0 feature
+        let mut mfeat: Option<Tensor> = None;
+        if v3 {
+            let h0 = self.conv("mh0.0", &f8)?;
+            let h1 = self.conv("mh1.0", &n16)?.upsample2_bilinear();
+            let h2 = self.conv("mh2.0", &n32)?.upsample2_bilinear();
+            let h2 = self.conv("mh2.2", &h2)?.upsample2_bilinear();
+            let mf = Tensor::add(&Tensor::add(&h0, &h1), &h2);
+            let mf = self.conv("mh.out", &mf)?.upsample2_bilinear();
+            let mlat = self.conv("mlat", &bb.st0)?;
+            let mf = Tensor::add(&mf, &mlat);
+            let mf = self.conv("mout.base", &mf)?;
+            let mf = self.conv("mout.conv", &mf)?;
+            dump_tensor("mask_feat", &mf);
+            mfeat = Some(mf);
+            lap!("mfeat");
+        }
+
         // decoder input sequence
         let d0 = self.conv("dec_in0", &f8)?;
         let d1 = self.conv("dec_in1", &n16)?;
@@ -969,15 +995,30 @@ impl CpuNet {
             anch[r * 10..(r + 1) * 10].copy_from_slice(&self.anchor[t * 10..(t + 1) * 10]);
         }
         let target = Tensor::from_vec(NQ, 1, DM, target);
-        let eref0 = self.mlp3(&target, "ebbox")?;
-        dump_tensor("eref0", &eref0);
-        dump_tensor("anch", &Tensor::from_vec(NQ, 1, 10, anch.clone()));
-        let mut refr = vec![0f32; NQ * 10];
-        for i in 0..NQ * 10 {
-            let v = eref0.data[i] + anch[i];
-            refr[i] = 1.0 / (1.0 + (-v).exp());
+        let mut refr;
+        if v3 {
+            // reference from the mask head: mq over dec_norm(target), boxes from mask_feat
+            let mut outq0 = Tensor::from_vec(NQ, 1, DM, target.data.clone());
+            self.ln_inplace(&mut outq0, "dec_norm")?;
+            let mq0 = self.mlp3(&outq0, "mq")?;
+            dump_tensor("mq0", &mq0);
+            let feat = mfeat.as_ref().expect("mask_feat for V3");
+            let refu = mask_box(feat, &mq0.data);
+            dump_tensor("init_ref_unact", &Tensor::from_vec(NQ, 1, 4, refu.clone()));
+            refr = refu.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect::<Vec<f32>>();
+            dump_tensor("ref0", &Tensor::from_vec(NQ, 1, 4, refr.clone()));
+        } else {
+            let eref0 = self.mlp3(&target, "ebbox")?;
+            dump_tensor("eref0", &eref0);
+            dump_tensor("anch", &Tensor::from_vec(NQ, 1, 10, anch.clone()));
+            refr = vec![0f32; NQ * 10];
+            for i in 0..NQ * 10 {
+                let v = eref0.data[i] + anch[i];
+                refr[i] = 1.0 / (1.0 + (-v).exp());
+            }
+            dump_tensor("ref0", &Tensor::from_vec(NQ, 1, 10, refr.clone()));
         }
-        dump_tensor("ref0", &Tensor::from_vec(NQ, 1, 10, refr.clone()));
+        let refw = if v3 { 4 } else { 10 };
 
         // decoder
         let mut x = target;
@@ -1014,7 +1055,7 @@ impl CpuNet {
             let aw = self.linear(&z, &format!("{dp}.ca.aw"), Act::None)?;
             let rt = refr_tensor(&refr);
             mark!(3);
-            let ca0 = unsafe { self.deform(&value, &offs, &aw, &rt) };
+            let ca0 = unsafe { self.deform(&value, &offs, &aw, &rt, refw) };
             mark!(4);
             let ca = self.linear(&ca0, &format!("{dp}.ca.op"), Act::None)?;
             mark!(5);
@@ -1032,7 +1073,11 @@ impl CpuNet {
             self.ln_inplace(&mut x3, &format!("{dp}.ln3"))?;
             x = x3;
 
-            let delta = self.mlp3(&x, &format!("dbbox{i}"))?;
+            let delta = if v3 {
+                self.mlp3(&x, "bbox_head")?
+            } else {
+                self.mlp3(&x, &format!("dbbox{i}"))?
+            };
             ref_update(&mut refr, &delta.data);
             mark!(7);
             dump_tensor(&format!("dec{i}"), &x);
@@ -1045,44 +1090,64 @@ impl CpuNet {
         }
 
         lap!("decoder");
-        let logits = self.linear(&x, "dcls5", Act::None)?;
-
-        // order heads
-        let oh = self.linear(&x, "ord5", Act::None)?;
-        let q = self.linear(&oh, "gp.q", Act::None)?;
-        let k = self.linear(&oh, "gp.k", Act::None)?;
-        let rel_raw = outer(&q.data, &k.data, 64);
-        let mut raw = rel_raw.clone();
-        for v in raw.iter_mut() {
-            *v *= 0.125;
-        }
-        let dir = sub_transpose(&raw);
-
-        let roh = self.linear(&x, "roor5", Act::None)?;
-        let rq = self.linear(&roh, "rgp.q", Act::None)?;
-        let rk = self.linear(&roh, "rgp.k", Act::None)?;
-        let rr = outer(&rq.data, &rk.data, 64);
-        let mut roor = rr;
-        for i in 0..NQ {
-            for j in 0..NQ {
-                roor[i * NQ + j] = roor[i * NQ + j] * 0.125 - if i == j { 1e4 } else { 0.0 };
+        let (logits, dir, rel, roor, warp) = if v3 {
+            let mut outq = Tensor::from_vec(NQ, 1, DM, x.data.clone());
+            self.ln_inplace(&mut outq, "dec_norm")?;
+            let logits = self.linear(&outq, "score_head", Act::None)?;
+            // single 128-wide global pointer, split into q/k halves
+            let oh = self.linear(&x, "order5", Act::None)?;
+            let gp = self.linear(&oh, "gp", Act::None)?;
+            let (mut qv, mut kv) = (vec![0f32; NQ * 64], vec![0f32; NQ * 64]);
+            for t in 0..NQ {
+                qv[t * 64..t * 64 + 64].copy_from_slice(&gp.data[t * 128..t * 128 + 64]);
+                kv[t * 64..t * 64 + 64].copy_from_slice(&gp.data[t * 128 + 64..t * 128 + 128]);
             }
-        }
-        let adj = normalize_adj(&roor);
-        let a2 = matmul(&adj, &adj);
-        let a3 = matmul(&a2, &adj);
-        let rel = finalize_rel(&dir, &adj, &a2, &a3, self.s2r_a);
+            let mut order = outer(&qv, &kv, 64);
+            for v in order.iter_mut() {
+                *v *= 0.125;
+            }
+            let dir = sub_transpose(&order);
+            lap!("order_heads");
+            (logits, dir, order, Vec::new(), Vec::new())
+        } else {
+            let logits = self.linear(&x, "dcls5", Act::None)?;
+            // order heads
+            let oh = self.linear(&x, "ord5", Act::None)?;
+            let q = self.linear(&oh, "gp.q", Act::None)?;
+            let k = self.linear(&oh, "gp.k", Act::None)?;
+            let rel_raw = outer(&q.data, &k.data, 64);
+            let mut raw = rel_raw.clone();
+            for v in raw.iter_mut() {
+                *v *= 0.125;
+            }
+            let dir = sub_transpose(&raw);
 
-        lap!("order_heads");
-        // warp head
-        let coord = Tensor { h: 50, w: 50, c: 2, data: self.coord.clone() };
-        let dc = Tensor::concat(&[&n16, &coord]);
-        let w0 = self.conv("dfm.0", &dc)?;
-        let w1 = self.conv("dfm.2", &w0)?;
-        let w2 = self.conv("dfm.4", &w1)?;
-        let warp = self.conv("dfm.6", &w2)?;
-
-        lap!("warp");
+            let roh = self.linear(&x, "roor5", Act::None)?;
+            let rq = self.linear(&roh, "rgp.q", Act::None)?;
+            let rk = self.linear(&roh, "rgp.k", Act::None)?;
+            let rr = outer(&rq.data, &rk.data, 64);
+            let mut roor = rr;
+            for i in 0..NQ {
+                for j in 0..NQ {
+                    roor[i * NQ + j] = roor[i * NQ + j] * 0.125 - if i == j { 1e4 } else { 0.0 };
+                }
+            }
+            let adj = normalize_adj(&roor);
+            let a2 = matmul(&adj, &adj);
+            let a3 = matmul(&a2, &adj);
+            let rel = finalize_rel(&dir, &adj, &a2, &a3, self.s2r_a);
+            lap!("order_heads");
+            // warp head
+            let coord = Tensor { h: 50, w: 50, c: 2, data: self.coord.clone() };
+            let dc = Tensor::concat(&[&n16, &coord]);
+            let w0 = self.conv("dfm.0", &dc)?;
+            let w1 = self.conv("dfm.2", &w0)?;
+            let w2 = self.conv("dfm.4", &w1)?;
+            let warp = self.conv("dfm.6", &w2)?;
+            lap!("warp");
+            (logits, dir, rel, roor, warp.data)
+        };
+        let _ = dir;
         if super::pool::prof_on() {
             let calls = super::pool::PROF_CALLS.load(std::sync::atomic::Ordering::Relaxed);
             let ns = super::pool::PROF_NS.load(std::sync::atomic::Ordering::Relaxed);
@@ -1102,7 +1167,9 @@ impl CpuNet {
             super::pool::PROF_WAIT.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         dump_tensor("logits", &Tensor::from_vec(NQ, 1, NC, logits.data.clone()));
-        dump_tensor("warp", &warp);
+        if !v3 {
+            dump_tensor("warp", &Tensor { h: 50, w: 50, c: warp.len() / 2500, data: warp.clone() });
+        }
         if self.prof() {
             conv_report();
             super::tensor::op_report();
@@ -1113,7 +1180,7 @@ impl CpuNet {
             boxes: refr,
             rel,
             roor,
-            warp: warp.data,
+            warp,
         })
     }
 }
@@ -1151,21 +1218,78 @@ fn p32_as_seq(t: &Tensor) -> Tensor {
 }
 
 /// Write one NHWC tensor to `$PPDL_CPU_DUMP/<name>.bin` when dumping is on.
+/// The lookup is cached so the tens-of-calls-per-forward cost is a single load.
 fn dump_tensor(name: &str, t: &Tensor) {
-    let dir = match std::env::var("PPDL_CPU_DUMP") {
-        Ok(d) => d,
-        Err(_) => return,
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var("PPDL_CPU_DUMP").ok()).as_deref() else {
+        return;
     };
-    std::fs::create_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir).ok();
     let mut bytes = Vec::with_capacity(t.data.len() * 4);
     for x in &t.data {
         bytes.extend_from_slice(&x.to_le_bytes());
     }
-    std::fs::write(std::path::Path::new(&dir).join(format!("{name}.bin")), bytes).ok();
+    std::fs::write(std::path::Path::new(dir).join(format!("{name}.bin")), bytes).ok();
 }
 
 fn refr_tensor(r: &[f32]) -> Tensor {
-    Tensor::from_vec(NQ, 1, 10, r.to_vec())
+    let c = r.len() / NQ;
+    Tensor::from_vec(NQ, 1, c, r.to_vec())
+}
+
+/// V3 mask head: mask_feat [200,200,32] x mq [300,32] -> cxcywh [300,4] (pre sigmoid).
+fn mask_box(feat: &Tensor, mq: &[f32]) -> Vec<f32> {
+    const HW: usize = 200;
+    const PIX: usize = HW * HW;
+    let mut out = vec![0f32; NQ * 4];
+    let fp = feat.data.as_ptr() as usize;
+    let op = out.as_mut_ptr() as usize;
+    super::pool::run_chunked(NQ, |q0, q1| unsafe {
+        let f = std::slice::from_raw_parts(fp as *const f32, PIX * 32);
+        let d = std::slice::from_raw_parts_mut(op as *mut f32, NQ * 4);
+        let inv = 1.0f32 / HW as f32;
+        for q in q0..q1 {
+            let qv = &mq[q * 32..q * 32 + 32];
+            let (mut lx0, mut ly0, mut lx1, mut ly1) = (HW, HW, 0usize, 0usize);
+            let mut any = false;
+            for p in 0..PIX {
+                let base = p * 32;
+                let mut s = 0f32;
+                for c in 0..32 {
+                    s += f[base + c] * qv[c];
+                }
+                if s > 0.0 {
+                    any = true;
+                    let y = p / HW;
+                    let x = p % HW;
+                    lx0 = lx0.min(x);
+                    lx1 = lx1.max(x);
+                    ly0 = ly0.min(y);
+                    ly1 = ly1.max(y);
+                }
+            }
+            let (bx0, by0, bx1, by1) = if !any {
+                (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            } else {
+                (
+                    lx0 as f32 * inv,
+                    ly0 as f32 * inv,
+                    (lx1 as f32 + 1.0) * inv,
+                    (ly1 as f32 + 1.0) * inv,
+                )
+            };
+            let invsig = |v: f32| {
+                // matches the reference: clamp to [0,1], then floor each side at 1e-5
+                let x = v.clamp(0.0, 1.0);
+                (x.max(1e-5) / (1.0 - x).max(1e-5)).ln()
+            };
+            d[q * 4] = invsig((bx0 + bx1) * 0.5);
+            d[q * 4 + 1] = invsig((by0 + by1) * 0.5);
+            d[q * 4 + 2] = invsig(bx1 - bx0);
+            d[q * 4 + 3] = invsig(by1 - by0);
+        }
+    });
+    out
 }
 
 /// `[seq][NHEAD*HDIM]` -> `[head][seq][HDIM]`, in parallel over the sequence.

@@ -599,3 +599,107 @@ pub fn run_data(
     };
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// V3 postprocess: top-300 over 7500 sigmoid scores, bbox decode, reading order
+// from the pairwise order matrix. Mirrors the ggml reference exactly.
+// ---------------------------------------------------------------------------
+
+/// One decoded V3 detection, in original-image pixel coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct V3Det {
+    pub cls_id: u32,
+    pub score: f32,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub order: u32,
+}
+
+pub const PPDL_V3_DET_FIELDS: usize = 7;
+
+/// Decode V3 outputs already on the host.
+pub fn run_v3_data(
+    logits: &[f32],
+    boxes: &[f32],
+    order: &[f32],
+    ori_h: usize,
+    ori_w: usize,
+) -> Vec<V3Det> {
+    // votes[j] = sum_i sigmoid(R[i][j] - R[j][i]) with R[i][j] = order[i*NQ + j] = q_i . k_j / 8
+    let mut votes = vec![0.0f32; NQ];
+    for j in 0..NQ {
+        let mut acc = 0.0f32;
+        for i in 0..NQ {
+            if i == j {
+                continue;
+            }
+            let diff = order[i * NQ + j] - order[j * NQ + i];
+            acc += 1.0 / (1.0 + (-diff).exp());
+        }
+        votes[j] = acc;
+    }
+    let mut ptr: Vec<usize> = (0..NQ).collect();
+    ptr.sort_by(|a, b| votes[*a].partial_cmp(&votes[*b]).unwrap());
+    let mut seq = vec![0u32; NQ];
+    for (rank, q) in ptr.iter().enumerate() {
+        seq[*q] = rank as u32;
+    }
+
+    let mut flat: Vec<(f32, usize)> = (0..NQ * NC)
+        .map(|i| (1.0 / (1.0 + (-logits[i]).exp()), i))
+        .collect();
+    flat.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+
+    let ow = ori_w as f32;
+    let oh = ori_h as f32;
+    let mut out = Vec::with_capacity(NQ);
+    for (score, idx) in flat.into_iter().take(NQ) {
+        let q = idx / NC;
+        let c = idx % NC;
+        let b = &boxes[q * 4..q * 4 + 4];
+        out.push(V3Det {
+            cls_id: c as u32,
+            score,
+            x0: (b[0] - b[2] * 0.5) * ow,
+            y0: (b[1] - b[3] * 0.5) * oh,
+            x1: (b[0] + b[2] * 0.5) * ow,
+            y1: (b[1] + b[3] * 0.5) * oh,
+            order: seq[q],
+        });
+    }
+    out
+}
+
+/// V3 decode straight from the engine buffers.
+pub fn run_v3(net: &mut Net, ori_h: usize, ori_w: usize) -> Result<Vec<V3Det>> {
+    let o = net.last;
+    let mut logits = vec![0.0f32; NQ * NC];
+    let mut boxes = vec![0.0f32; NQ * 4];
+    let mut order = vec![0.0f32; NQ * NQ];
+    {
+        let v = net.eng.arena_view(o.logits, logits.len())?;
+        net.eng.download_view(&v, &mut logits)?;
+        let v = net.eng.arena_view(o.boxes, boxes.len())?;
+        net.eng.download_view(&v, &mut boxes)?;
+        let v = net.eng.arena_view(o.rel, order.len())?;
+        net.eng.download_view(&v, &mut order)?;
+    }
+    Ok(run_v3_data(&logits, &boxes, &order, ori_h, ori_w))
+}
+
+/// Flat 7-field rows, same layout as the ggml reference `out0.bin`.
+pub fn v3_rows(dets: &[V3Det]) -> Vec<f32> {
+    let mut v = Vec::with_capacity(dets.len() * PPDL_V3_DET_FIELDS);
+    for d in dets {
+        v.push(d.cls_id as f32);
+        v.push(d.score);
+        v.push(d.x0);
+        v.push(d.y0);
+        v.push(d.x1);
+        v.push(d.y1);
+        v.push(d.order as f32);
+    }
+    v
+}

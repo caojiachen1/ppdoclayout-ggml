@@ -89,7 +89,7 @@ fn main() -> Result<()> {
     }
 
     if opbench {
-        let mut net = Net::new(&model, 300_000_000)?;
+        let mut net = Net::new(&model, 320_000_000)?;
         let ops = [
             ("stem1", 800usize, 800usize), ("stem2a", 400, 400), ("stem2b", 400, 400), ("stem3", 400, 400), ("stem4", 200, 200),
             ("st0.b0.l0", 200, 200), ("st0.b0.agg0", 200, 200),
@@ -112,7 +112,11 @@ fn main() -> Result<()> {
     let raw = std::fs::read(&input)?;    let img: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
     anyhow::ensure!(img.len() == 3 * 800 * 800, "input must be 3x800x800 f32");
 
-    let mut net = Net::new(&model, 280_000_000)?;
+    let mut net = Net::new(&model, 320_000_000)?;
+    let v3 = net.version == 3;
+    if v3 && opbench {
+        anyhow::bail!("--opbench times the V4 head layout; point it at V4 weights");
+    }
 
     for _ in 0..3 {
         net.forward(&img)?;
@@ -227,6 +231,21 @@ fn main() -> Result<()> {
         Ok(())
     };
     dump("logits.bin", o.logits, 300 * 25)?;
+    if v3 {
+        // V3 boxes are the four mask-derived fields; there is no warp head.
+        dump("boxes.bin", o.boxes, 300 * 4)?;
+        dump("rel.bin", o.rel, 300 * 300)?;
+        let dets = ppdoclayout_cuda::post::run_v3(&mut net, ori_h, ori_w)?;
+        let rows = ppdoclayout_cuda::post::v3_rows(&dets);
+        let mut bytes = Vec::with_capacity(rows.len() * 4);
+        for x in &rows {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        std::fs::create_dir_all(&out_dir).ok();
+        std::fs::write(out_dir.join("out0.bin"), bytes)?;
+        println!("dets {}", dets.len());
+        return Ok(());
+    }
     dump("boxes.bin", o.boxes, 300 * 10)?;
     dump("rel.bin", o.rel, 300 * 300)?;
     dump("roor.bin", o.roor, 300 * 300)?;
@@ -238,3 +257,4 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+

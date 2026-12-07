@@ -343,6 +343,56 @@ impl Tensor {
         Tensor { h: h2, w: w2, c, data: out }
     }
 
+    /// 2x bilinear upsample with the ggml coordinate convention: source
+    /// `(i + 0.5) / 2 - 0.5`, floor, then *clamp the floor index* (so the first
+    /// row/column blends pixels 0 and 1 instead of repeating pixel 0).
+    pub fn upsample2_bilinear(&self) -> Tensor {
+        let _p = OpTimer::new("upsample2_bilinear");
+        let (h, w, c) = (self.h, self.w, self.c);
+        let (h2, w2) = (h * 2, w * 2);
+        let mut out = uninit(h2 * w2 * c);
+        let src = self.data.as_ptr() as usize;
+        let dst = out.as_mut_ptr() as usize;
+        // precompute per-axis taps
+        let axis = |n: usize, on: usize| -> Vec<(usize, usize, f32)> {
+            (0..on)
+                .map(|i| {
+                    let f = (i as f32 + 0.5) * 0.5 - 0.5;
+                    let f0 = f.floor();
+                    // indices clamp independently from the unclamped floor, matching ggml:
+                    // at the border both taps collapse onto the edge sample.
+                    let i0 = (f0 as isize).clamp(0, n as isize - 1) as usize;
+                    let i1 = ((f0 as isize + 1).clamp(0, n as isize - 1)) as usize;
+                    let t = (f - f0).clamp(0.0, 1.0);
+                    (i0, i1, t)
+                })
+                .collect()
+        };
+        let ya = axis(h, h2);
+        let xa = axis(w, w2);
+        super::pool::run_chunked(h2, |y0, y1| unsafe {
+            let s = std::slice::from_raw_parts(src as *const f32, h * w * c);
+            let d = std::slice::from_raw_parts_mut(dst as *mut f32, h2 * w2 * c);
+            for y in y0..y1 {
+                let (ya0, ya1, ty) = ya[y];
+                for x in 0..w2 {
+                    let (xa0, xa1, tx) = xa[x];
+                    let p00 = (ya0 * w + xa0) * c;
+                    let p01 = (ya0 * w + xa1) * c;
+                    let p10 = (ya1 * w + xa0) * c;
+                    let p11 = (ya1 * w + xa1) * c;
+                    let o = (y * w2 + x) * c;
+                    for k in 0..c {
+                        let top = s[p00 + k] * (1.0 - tx) + s[p01 + k] * tx;
+                        let bot = s[p10 + k] * (1.0 - tx) + s[p11 + k] * tx;
+                        d[o + k] = top * (1.0 - ty) + bot * ty;
+                    }
+                }
+            }
+        });
+        Tensor { h: h2, w: w2, c, data: out }
+    }
+
     /// 2x2 max pool with stride 2, padding the bottom/right when odd.
     pub fn maxpool2(&self) -> Tensor {
         let _p = OpTimer::new("maxpool2");

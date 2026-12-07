@@ -27,6 +27,9 @@ const BN_EPS: f64 = 1e-5;
 
 /// Derived once, from the same numbers, by `scripts/onnx_map.py`.
 const TABLE: &str = include_str!("onnx_map.tsv");
+/// The V3 export: same backbone, no deformable warp head, and a mask-driven
+/// reference box instead of learned anchors.
+const TABLE_V3: &str = include_str!("onnx_map_v3.tsv");
 
 #[derive(Debug, Clone)]
 pub enum Attr {
@@ -548,8 +551,17 @@ fn project(t: &Tensor, transpose: bool, axis: usize, slice: Option<(usize, usize
 }
 
 /// Build the engine's tensor table out of the deploy graph.
+///
+/// The two revisions export under the same op conventions but with entirely
+/// different node names, so the table is a per-revision artefact. Whichever
+/// table names a node this graph does not produce is the wrong one, and
+/// `build_table` says so on its first row.
 pub fn weights(bytes: &[u8]) -> Result<Weights> {
     let g = Graph::parse(bytes)?;
+    build_table(&g, TABLE).or_else(|first| build_table(&g, TABLE_V3).map_err(|_| first))
+}
+
+fn build_table(g: &Graph, rows: &str) -> Result<Weights> {
     let mut consumers: HashMap<&str, &Node> = HashMap::new();
     for n in &g.nodes {
         for i in &n.inputs {
@@ -561,9 +573,10 @@ pub fn weights(bytes: &[u8]) -> Result<Weights> {
         tensors: Vec::with_capacity(522),
         arena: Vec::new(),
     };
-    // A convolution whose bias the export wrote as a separate `Add`.
+    // The name table rows: C = convolution, B = separate bias Add, Z = a 1x1
+    // branch folded into the neighbouring 3x3, L = linear or reshaped constant.
     let mut add_bias: HashMap<&str, &str> = HashMap::new();
-    for line in TABLE.lines() {
+    for line in rows.lines() {
         if let Some(rest) = line.strip_prefix("B\t") {
             let mut it = rest.split('\t');
             if let (Some(base), Some(src)) = (it.next(), it.next()) {
@@ -571,7 +584,7 @@ pub fn weights(bytes: &[u8]) -> Result<Weights> {
             }
         }
     }
-    for line in TABLE.lines() {
+    for line in rows.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -618,10 +631,11 @@ pub fn weights(bytes: &[u8]) -> Result<Weights> {
             other => bail!("unknown row {other:?} in the onnx name table"),
         }
     }
-    if table.tensors.len() < 500 {
+    if table.tensors.len() < 400 {
         bail!("onnx table resolved only {} tensors", table.tensors.len());
     }
-    Ok(Weights::build(table.tensors, 4, 1.0, None, table.arena))
+    // The revision comes from the names that were resolved, not the table.
+    Ok(Weights::build(table.tensors, 0, 1.0, None, table.arena))
 }
 
 #[cfg(test)]
@@ -675,14 +689,29 @@ mod tests {
 
     #[test]
     fn onnx_reproduces_the_gguf_table_bit_for_bit() {
-        const GGUF: &str = r"models\PP-DocLayoutV4-f32.gguf";
-        let Ok(bytes) = std::fs::read(ONNX) else { return };
-        let Ok(reference) = Weights::open(std::path::Path::new(GGUF)) else { return };
-        let ours = weights(&bytes).unwrap();
+        compare_with_gguf(
+            ONNX,
+            r"models\PP-DocLayoutV4-f32.gguf",
+            |n| n.starts_with("dcls") && !n.starts_with("dcls5"),
+        );
+    }
 
-        // the engine never asks for the dcls0..4 heads, so the graph does not
-        // carry them
-        let skip = |n: &str| n.starts_with("dcls") && !n.starts_with("dcls5");
+    /// The V3 export drops the five auxiliary `order` heads the checkpoint
+    /// carries; everything else has to agree to the bit.
+    #[test]
+    fn v3_onnx_reproduces_the_gguf_table_bit_for_bit() {
+        compare_with_gguf(
+            r"models\PP-DocLayoutV3.onnx",
+            r"models\PP-DocLayoutV3-f32.gguf",
+            |n| n.starts_with("order") && n != "order5.weight" && n != "order5.bias",
+        );
+    }
+
+    fn compare_with_gguf(onnx: &str, gguf: &str, skip: impl Fn(&str) -> bool) {
+        let Ok(bytes) = std::fs::read(onnx) else { return };
+        let Ok(reference) = Weights::open(std::path::Path::new(gguf)) else { return };
+        let ours = weights(&bytes).unwrap();
+        assert_eq!(ours.version, reference.version, "revision");
 
         // Twelve bottlenecks are two parallel convolutions in the checkpoint and
         // one fused 3x3 in the graph; they are compared as a sum below.
@@ -719,7 +748,14 @@ mod tests {
             };
             let b = reference.f32(&t.name).unwrap();
             if let Ok(s) = ours.shape(&t.name) {
-                assert_eq!(s, t.dims, "{}: shape", t.name);
+                // A bias folded out of a 4-D `Add` keeps its rank in the V3
+                // checkpoint; the element count is what the kernels use.
+                let n: usize = s.iter().product();
+                let m: usize = t.dims.iter().product();
+                assert_eq!(n, m, "{}: element count {s:?} vs {:?}", t.name, t.dims);
+                if s.len() == t.dims.len() {
+                    assert_eq!(s, t.dims, "{}: shape", t.name);
+                }
             }
             if a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits()) {
                 let rel = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);

@@ -734,10 +734,91 @@ __device__ __forceinline__ float quad_extent(const float * r, int off) {
     return mx - mn;
 }
 
-// val [13125, 256]; off [300,192]; aw [300,96]; ref [300,10]; out [300,256]
+// 2x bilinear upsample, ggml semantics: source coordinate (i+0.5)/2-0.5 with the
+// base index clamped afterwards, so the first sample blends pixels 0 and 1.
+__global__ void k_up_bilinear(const float * __restrict__ in, float * __restrict__ out,
+                              int H, int W, int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int OH = H * 2, OW = W * 2;
+    if (idx >= OH * OW * C) return;
+    int c = idx % C;
+    int p = idx / C;
+    int y = p / OW, x = p % OW;
+    float fy = (y + 0.5f) * 0.5f - 0.5f;
+    float fx = (x + 0.5f) * 0.5f - 0.5f;
+    int y0 = (int)floorf(fy), y1 = y0 + 1;
+    int x0 = (int)floorf(fx), x1 = x0 + 1;
+    float ty = fminf(fmaxf(fy - (float)y0, 0.0f), 1.0f);
+    float tx = fminf(fmaxf(fx - (float)x0, 0.0f), 1.0f);
+    y0 = max(0, min(y0, H - 1)); y1 = max(0, min(y1, H - 1));
+    x0 = max(0, min(x0, W - 1)); x1 = max(0, min(x1, W - 1));
+    float a = in[((size_t)y0 * W + x0) * C + c];
+    float b = in[((size_t)y0 * W + x1) * C + c];
+    float cc = in[((size_t)y1 * W + x0) * C + c];
+    float d = in[((size_t)y1 * W + x1) * C + c];
+    out[idx] = a * (1 - tx) * (1 - ty) + b * tx * (1 - ty) + cc * (1 - tx) * ty + d * tx * ty;
+}
+
+// mask logits -> inverse_sigmoid(cxcywh) for one query per block.
+// feat [40000, 32] (200x200 C-last), q [nq, 32] -> out [nq, 4]
+__global__ void k_mask_box(const float * __restrict__ feat, const float * __restrict__ q,
+                           float * __restrict__ out, int nq) {
+    const int HW = 200;
+    const int PIX = HW * HW;
+    __shared__ int sb[4];
+    int qi = blockIdx.x;
+    if (qi >= nq) return;
+    if (threadIdx.x == 0) { sb[0] = HW; sb[1] = HW; sb[2] = -1; sb[3] = -1; }
+    __syncthreads();
+    const float * qv = q + (size_t)qi * 32;
+    int lx0 = HW, ly0 = HW, lx1 = -1, ly1 = -1;
+    for (int p = threadIdx.x; p < PIX; p += blockDim.x) {
+        const float * f = feat + (size_t)p * 32;
+        float acc = 0.0f;
+        for (int c = 0; c < 32; c++) acc = fmaf(f[c], qv[c], acc);
+        if (acc > 0.0f) {
+            int y = p / HW, x = p % HW;
+            lx0 = min(lx0, x); lx1 = max(lx1, x);
+            ly0 = min(ly0, y); ly1 = max(ly1, y);
+        }
+    }
+    atomicMin(&sb[0], lx0);
+    atomicMin(&sb[1], ly0);
+    atomicMax(&sb[2], lx1);
+    atomicMax(&sb[3], ly1);
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+    if (sb[2] >= 0) {
+        bx0 = (float)sb[0];
+        by0 = (float)sb[1];
+        bx1 = (float)sb[2] + 1.0f;
+        by1 = (float)sb[3] + 1.0f;
+    }
+    const float inv = 1.0f / (float)HW;
+    bx0 *= inv; bx1 *= inv; by0 *= inv; by1 *= inv;
+    float cx = (bx0 + bx1) * 0.5f, cy = (by0 + by1) * 0.5f;
+    float bw = bx1 - bx0, bh = by1 - by0;
+    out[(size_t)qi * 4 + 0] = invsig(cx);
+    out[(size_t)qi * 4 + 1] = invsig(cy);
+    out[(size_t)qi * 4 + 2] = invsig(bw);
+    out[(size_t)qi * 4 + 3] = invsig(bh);
+}
+
+// 128-wide global pointer -> q [nq,64] and k [nq,64]
+__global__ void k_split_gp(const float * __restrict__ gp, float * __restrict__ q,
+                           float * __restrict__ k, int nq) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nq * 64) return;
+    int t = idx / 64, c = idx % 64;
+    q[idx] = gp[(size_t)t * 128 + c];
+    k[idx] = gp[(size_t)t * 128 + 64 + c];
+}
+
+// val [13125, 256]; off [300,192]; aw [300,96]; ref [300,rd] (rd = 10 quad or 4 cxcywh)
 __global__ void k_deform(const float * __restrict__ val, const float * __restrict__ off,
                          const float * __restrict__ awr, const float * __restrict__ ref,
-                         float * __restrict__ out, int nq) {
+                         float * __restrict__ out, int nq, int rd) {
     const int LVL_W[3] = {100, 50, 25};
     const int LVL_H[3] = {100, 50, 25};
     const int LVL_START[3] = {0, 10000, 12500};
@@ -748,9 +829,10 @@ __global__ void k_deform(const float * __restrict__ val, const float * __restric
     int lane = threadIdx.x & 31;
     if (h >= 8 || lane >= 32) return;
 
-    const float * rq = ref + (size_t)q * 10;
+    const float * rq = ref + (size_t)q * rd;
     float cx = rq[0], cy = rq[1];
-    float w = quad_extent(rq, 2), hh = quad_extent(rq, 3);
+    float w = rd == 4 ? rq[2] : quad_extent(rq, 2);
+    float hh = rd == 4 ? rq[3] : quad_extent(rq, 3);
 
     float acc = 0.0f;
     const float * a = awr + (size_t)q * 96 + h * 12;

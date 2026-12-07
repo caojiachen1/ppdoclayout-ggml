@@ -62,3 +62,7 @@ bench/seen_thumbs.json
 bench/scratch/
 bench/results.jsonl.ggml017
 bench/seen_thumbs.json.ggml017
+
+# V3 reference dumps from the ggml binary (regenerate with --dump-dir / --dump-raw)
+ref_v3/
+tmp_v3rs/

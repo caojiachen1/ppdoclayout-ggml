@@ -34,6 +34,10 @@ class Graph:
                 for a in n.attribute:
                     if a.name == "value":
                         self.consts[n.output[0]] = numpy_helper.to_array(a.t)
+        # Older exports carry the weights as initializers instead of Constant
+        # nodes; both spellings are constants for the purposes of this script.
+        for init in g.initializer:
+            self.consts.setdefault(init.name, numpy_helper.to_array(init))
         self.prod = {}
         self.cons = {}
         self.prov = {}
@@ -319,6 +323,9 @@ def main():
     names = {}
     for name, value in g.all_values():
         names.setdefault(digest(value), name)
+    # initializers never appear as node outputs, so they are added directly
+    for name, value in g.consts.items():
+        names.setdefault(digest(value), name)
     by_hash = {}
     for k, v in ours.items():
         by_hash.setdefault(digest(v), []).append(k)
@@ -414,9 +421,20 @@ def main():
     # halves share the same channel order, so the dot product our engine takes
     # is unchanged even though the halves are not the checkpoint's own columns.
     for einsum, prefix in (("p2o.pd_op.einsum.0.0", "rgp."), ("p2o.pd_op.einsum.1.0", "gp.")):
+        if einsum not in g.prod:
+            # V3 exports a single 128-wide order projection instead of the
+            # split-head V4 graph; it is matched by digest like any other
+            # linear, so there is nothing to carve out here.
+            continue
         src, bias_src = head_source(g, g.prod[einsum])
         if src is None:
             print("   no head source for", einsum)
+            continue
+        if any(e["src"] == src for e in linear.values()):
+            # A single 128-wide projection is already mapped onto one name (the
+            # V3 checkpoint keeps q and k in one matrix), so there is no fused
+            # pair to split here.
+            print("   head already whole:", src)
             continue
         print("   head", prefix, "<-", src, "+", bias_src)
         for i, qk in enumerate(("q", "k")):

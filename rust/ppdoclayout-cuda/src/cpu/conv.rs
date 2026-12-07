@@ -269,12 +269,16 @@ impl PackedConv {
     ) {
         for b in 0..ocb {
             let mut y = y0;
+            while y + 6 <= y1 {
+                self.block_rows::<6>(input, out, y, b);
+                y += 6;
+            }
             while y + 4 <= y1 {
-                self.block4_rows(input, out, y, b);
+                self.block_rows::<4>(input, out, y, b);
                 y += 4;
             }
             while y < y1 {
-                self.block1::<4>(input, ih, iw, ow, out, y, 0, b);
+                self.block_rows::<1>(input, out, y, b);
                 y += 1;
             }
         }
@@ -509,11 +513,13 @@ impl PackedConv {
         }
     }
 
-    /// Four consecutive output rows of a flat projection (`k == 1`, `iw == 1`), 64 output
-    /// channels. Same 16-accumulator shape as `block4`, with the row as the shared axis.
+    /// `R` consecutive rows of a flat projection (`k == 1`, `iw == 1`), 64 output channels.
+    /// The row takes the place the four pixels take in `block4`, so the tile has the same
+    /// 4R accumulators; six rows is the deepest block that still leaves the four weight
+    /// vectors room in the 32 zmm registers.
     #[inline(always)]
-    unsafe fn block4_rows(&self, input: &[f32], out: &mut [f32], y: usize, ob: usize) {
-        let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+    unsafe fn block_rows<const R: usize>(&self, input: &[f32], out: &mut [f32], y: usize, ob: usize) {
+        let mut acc = [[_mm512_setzero_ps(); 4]; R];
         let src = input.as_ptr().add(y * self.ic);
         let wb = self.w.as_ptr().add(ob * self.ic * 64);
         for c in 0..self.ic {
@@ -522,21 +528,15 @@ impl PackedConv {
             let w1 = _mm512_loadu_ps(wp.add(16));
             let w2 = _mm512_loadu_ps(wp.add(32));
             let w3 = _mm512_loadu_ps(wp.add(48));
-            macro_rules! row {
-                ($i:expr) => {{
-                    let xv = _mm512_set1_ps(*src.add($i * self.ic + c));
-                    acc[$i][0] = _mm512_fmadd_ps(xv, w0, acc[$i][0]);
-                    acc[$i][1] = _mm512_fmadd_ps(xv, w1, acc[$i][1]);
-                    acc[$i][2] = _mm512_fmadd_ps(xv, w2, acc[$i][2]);
-                    acc[$i][3] = _mm512_fmadd_ps(xv, w3, acc[$i][3]);
-                }};
+            for i in 0..R {
+                let xv = _mm512_set1_ps(*src.add(i * self.ic + c));
+                acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
+                acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
+                acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
+                acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
             }
-            row!(0);
-            row!(1);
-            row!(2);
-            row!(3);
         }
-        for i in 0..4 {
+        for i in 0..R {
             let base = (y + i) * self.oc + ob * 64;
             for j in 0..4 {
                 let bias = _mm512_loadu_ps(self.b.as_ptr().add(ob * 64 + j * 16));

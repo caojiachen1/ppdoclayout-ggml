@@ -201,11 +201,14 @@ stem 6, warp and ordering 3.5. 141 ms of it is 224 conv layers; the remaining ~3
 (5), attention softmax and the deform/order heads, and the padding sweeps in the stem.
 
 The 3x3 kernels reach 836 GFLOPS on the 100x100x256 shape, i.e. 76% of this part's 1.1 T
-MAC/s FP32 ceiling, so the convolution side is done. Two things get it there on the shapes
+MAC/s FP32 ceiling, so the convolution side is done. Three things get it there on the shapes
 this net actually uses: an output-channel block that is not full (`st0`'s 48 channels,
 `stem2`'s 32) only carries three or two accumulators instead of four, so the padded lanes
-stop consuming FMAs, and a 1x1 onto a single-column tensor tiles over rows rather than
-columns, sharing one weight load between four rows. Three attempts to go further are
+stop consuming FMAs; a 1x1 onto a single-column tensor tiles over rows rather than columns,
+sharing one weight load between rows; and those row tiles are six deep, not four, which puts
+24 accumulators next to the four weight vectors and hides more FMA latency — `linear` drops
+from 17.3-18.2 to 15.5 ms over 108 calls, and the flat projections (`ca.vp`) follow, for
+about 2.7% end to end (median of six paired rounds: 0.973). Three attempts to go further are
 recorded here so they are not repeated: Winograd F(2x2,3x3) is slower end to end (the
 input/output transforms cost more than the 2.25x MAC saving buys at 256 channels), fusing
 the RepVGG 1x1 branch into the 3x3 kernel doubles the kernel footprint and spills the

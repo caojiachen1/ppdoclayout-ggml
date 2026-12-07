@@ -527,59 +527,62 @@ unsafe fn gemm_ob(
     use std::arch::x86_64::*;
     let ws = oc.div_ceil(64) * 64;
     let mut q = r0;
+    // Six rows per pass through the weights: 24 accumulators still fit in the 32 zmm
+    // registers next to the four weight vectors, and a deeper accumulator block hides more
+    // of the FMA latency than four rows does. The 4-row and 1-row steps only handle the
+    // tail of a band.
+    while q + 6 <= r1 {
+        gemm_rows::<6>(x, w, b, ic, oc, ws, ob, out, q);
+        q += 6;
+    }
     while q + 4 <= r1 {
-        let mut a = [[_mm512_setzero_ps(); 4]; 4];
-        for i in 0..ic {
-            let wp = w.add(i * ws + ob * 64);
-            let w0 = _mm512_loadu_ps(wp);
-            let w1 = _mm512_loadu_ps(wp.add(16));
-            let w2 = _mm512_loadu_ps(wp.add(32));
-            let w3 = _mm512_loadu_ps(wp.add(48));
-            for j in 0..4 {
-                let xv = _mm512_set1_ps(*x.add((q + j) * ic + i));
-                a[j][0] = _mm512_fmadd_ps(xv, w0, a[j][0]);
-                a[j][1] = _mm512_fmadd_ps(xv, w1, a[j][1]);
-                a[j][2] = _mm512_fmadd_ps(xv, w2, a[j][2]);
-                a[j][3] = _mm512_fmadd_ps(xv, w3, a[j][3]);
-            }
-        }
-        for j in 0..4 {
-            for k in 0..4 {
-                let base = ob * 64 + k * 16;
-                if base >= oc {
-                    continue;
-                }
-                let v = _mm512_add_ps(a[j][k], _mm512_loadu_ps(b.add(base)));
-                let dst = out.as_mut_ptr().add((q + j) * oc + base);
-                let rem = oc - base;
-                if rem >= 16 {
-                    _mm512_storeu_ps(dst, v);
-                } else {
-                    let mut tmp = [0f32; 16];
-                    _mm512_storeu_ps(tmp.as_mut_ptr(), v);
-                    std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, rem);
-                }
-            }
-        }
+        gemm_rows::<4>(x, w, b, ic, oc, ws, ob, out, q);
         q += 4;
     }
     while q < r1 {
-        let mut a = [_mm512_setzero_ps(); 4];
-        for i in 0..ic {
-            let xv = _mm512_set1_ps(*x.add(q * ic + i));
-            let wp = w.add(i * ws + ob * 64);
-            a[0] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), a[0]);
-            a[1] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), a[1]);
-            a[2] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), a[2]);
-            a[3] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(48)), a[3]);
+        gemm_rows::<1>(x, w, b, ic, oc, ws, ob, out, q);
+        q += 1;
+    }
+}
+
+/// `R` rows x 64 output channels, `4R` accumulators.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn gemm_rows<const R: usize>(
+    x: *const f32,
+    w: *const f32,
+    b: *const f32,
+    ic: usize,
+    oc: usize,
+    ws: usize,
+    ob: usize,
+    out: &mut [f32],
+    q: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut a = [[_mm512_setzero_ps(); 4]; R];
+    for i in 0..ic {
+        let wp = w.add(i * ws + ob * 64);
+        let w0 = _mm512_loadu_ps(wp);
+        let w1 = _mm512_loadu_ps(wp.add(16));
+        let w2 = _mm512_loadu_ps(wp.add(32));
+        let w3 = _mm512_loadu_ps(wp.add(48));
+        for j in 0..R {
+            let xv = _mm512_set1_ps(*x.add((q + j) * ic + i));
+            a[j][0] = _mm512_fmadd_ps(xv, w0, a[j][0]);
+            a[j][1] = _mm512_fmadd_ps(xv, w1, a[j][1]);
+            a[j][2] = _mm512_fmadd_ps(xv, w2, a[j][2]);
+            a[j][3] = _mm512_fmadd_ps(xv, w3, a[j][3]);
         }
-        for (k, ak) in a.iter().enumerate() {
+    }
+    for j in 0..R {
+        for k in 0..4 {
             let base = ob * 64 + k * 16;
             if base >= oc {
                 continue;
             }
-            let v = _mm512_add_ps(*ak, _mm512_loadu_ps(b.add(base)));
-            let dst = out.as_mut_ptr().add(q * oc + base);
+            let v = _mm512_add_ps(a[j][k], _mm512_loadu_ps(b.add(base)));
+            let dst = out.as_mut_ptr().add((q + j) * oc + base);
             let rem = oc - base;
             if rem >= 16 {
                 _mm512_storeu_ps(dst, v);
@@ -589,7 +592,6 @@ unsafe fn gemm_ob(
                 std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, rem);
             }
         }
-        q += 1;
     }
 }
 

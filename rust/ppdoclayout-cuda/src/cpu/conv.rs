@@ -1084,6 +1084,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "timing assertion; run with --ignored on an idle machine"]
     fn bench_layer() {
         let (ih, iw, ic, oc) = (100, 100, 256, 256);
         let mut w = vec![0f32; 9 * ic * oc];

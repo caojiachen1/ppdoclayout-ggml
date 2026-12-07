@@ -1,0 +1,5 @@
+[build]
+# Keep build output beside the crate, where every script and the shadow
+# binaries for A/B runs already look for it. Without this the workspace root
+# would take the target directory over and move it to the repository top level.
+target-dir = "rust/ppdoclayout-cuda/target"

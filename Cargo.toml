@@ -1,0 +1,14 @@
+# The Rust inference engine lives in `rust/ppdoclayout-cuda`, but consumers pull
+# it as a git dependency. Cargo resolves a git dependency by reading the manifest
+# at the repository root, so that root has to declare a workspace that contains
+# the crate -- otherwise `ppdoclayout-cuda = { git = ... }` cannot find it.
+[workspace]
+resolver = "2"
+members = ["rust/ppdoclayout-cuda"]
+exclude = ["rust/ppdoclayout", "rust/convbench", "ggml"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

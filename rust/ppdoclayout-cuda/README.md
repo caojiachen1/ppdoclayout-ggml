@@ -161,6 +161,10 @@ Median across the whole sample set: **203.6 ms for ORT against 184 ms here**, i.
 faster end to end. The two rows cover the same work — ORT's `infer` runs its session and
 then the same `post.rs` decode, which costs 2.0 ms on this part.
 
+A later window, four interleaved rounds at 8% load: ORT p50 211–217 ms (min 209–214), this
+crate 174–185 ms forward (min) and 181–196 ms median, so 12% ahead on the median and 16% on
+the best run.
+
 Both sides move by ±10 ms between runs, and they move *together*: the cleanest samples pair
 169 against 183 (8% ahead), the most contended 184 against 219 (16% ahead). A single run
 proves nothing here; the comparison has to be interleaved and repeated. The tail comes from

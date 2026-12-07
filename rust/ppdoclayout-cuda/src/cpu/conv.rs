@@ -94,6 +94,24 @@ impl PackedConv {
         y1: usize,
     ) {
         let ocb = self.oc.div_ceil(64);
+        // A 1x1 projection onto a single-column tensor is a plain matmul over rows. The
+        // column kernel degenerates to one pixel per call there, so it reloads the whole
+        // filter bank for every row; tiling over rows instead shares one weight load
+        // between four of them.
+        if ow == 1 && self.k == 1 && self.stride == 1 && self.pad == 0 {
+            for b in 0..ocb {
+                let mut y = y0;
+                while y + 4 <= y1 {
+                    self.block4_rows(input, out, y, b);
+                    y += 4;
+                }
+                while y < y1 {
+                    self.block1(input, ih, iw, ow, out, y, 0, b);
+                    y += 1;
+                }
+            }
+            return;
+        }
         // output-channel block outermost: one 3x3 filter bank stays resident in L2 while the
         // thread walks its rows, instead of streaming the whole bank once per pixel group
         for b in 0..ocb {
@@ -167,6 +185,46 @@ impl PackedConv {
             let rem = self.oc.saturating_sub(ob * 64 + j * 16);
             if rem > 0 {
                 store16(out.as_mut_ptr().add(base + j * 16), a, rem);
+            }
+        }
+    }
+
+    /// Four consecutive output rows of a flat projection (`k == 1`, `iw == 1`), 64 output
+    /// channels. Same 16-accumulator shape as `block4`, with the row as the shared axis.
+    #[inline(always)]
+    unsafe fn block4_rows(&self, input: &[f32], out: &mut [f32], y: usize, ob: usize) {
+        let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+        let src = input.as_ptr().add(y * self.ic);
+        let wb = self.w.as_ptr().add(ob * self.ic * 64);
+        for c in 0..self.ic {
+            let wp = wb.add(c * 64);
+            let w0 = _mm512_loadu_ps(wp);
+            let w1 = _mm512_loadu_ps(wp.add(16));
+            let w2 = _mm512_loadu_ps(wp.add(32));
+            let w3 = _mm512_loadu_ps(wp.add(48));
+            macro_rules! row {
+                ($i:expr) => {{
+                    let xv = _mm512_set1_ps(*src.add($i * self.ic + c));
+                    acc[$i][0] = _mm512_fmadd_ps(xv, w0, acc[$i][0]);
+                    acc[$i][1] = _mm512_fmadd_ps(xv, w1, acc[$i][1]);
+                    acc[$i][2] = _mm512_fmadd_ps(xv, w2, acc[$i][2]);
+                    acc[$i][3] = _mm512_fmadd_ps(xv, w3, acc[$i][3]);
+                }};
+            }
+            row!(0);
+            row!(1);
+            row!(2);
+            row!(3);
+        }
+        for i in 0..4 {
+            let base = (y + i) * self.oc + ob * 64;
+            for j in 0..4 {
+                let bias = _mm512_loadu_ps(self.b.as_ptr().add(ob * 64 + j * 16));
+                let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
+                let rem = self.oc.saturating_sub(ob * 64 + j * 16);
+                if rem > 0 {
+                    store16(out.as_mut_ptr().add(base + j * 16), a, rem);
+                }
             }
         }
     }
@@ -692,6 +750,30 @@ mod tests {
             }
             println!("act={act:?} worst {worst} at {at:?} got={} want={}", got[(at.0 * ow + at.1) * oc + at.2], want[(at.0 * ow + at.1) * oc + at.2]);
             assert!(worst < 1e-3, "act={act:?} max diff {worst} at {at:?}");
+        }
+    }
+
+    /// A projection onto a single-column tensor takes the row-tiled kernel, including its
+    /// tail when the row count is not a multiple of four.
+    #[test]
+    fn matches_naive_flat() {
+        let (ih, iw, ic, oc) = (37, 1, 40, 72);
+        let mut w = vec![0f32; ic * oc];
+        for (i, v) in w.iter_mut().enumerate() {
+            *v = ((i * 29) % 97) as f32 * 0.01 - 0.5;
+        }
+        let b: Vec<f32> = (0..oc).map(|i| (i % 5) as f32 * 0.1 - 0.2).collect();
+        let input: Vec<f32> = (0..ih * ic).map(|i| ((i * 17) % 83) as f32 * 0.01).collect();
+        for act in [Act::None, Act::Silu] {
+            let pc = PackedConv::pack(&w, &b, ic, oc, 1, 1, 0, 1, act);
+            let (oh, ow) = pc.out_hw(ih, iw);
+            assert_eq!((oh, ow), (37, 1));
+            let mut got = vec![0f32; oh * oc];
+            pc.forward(&input, ih, iw, &mut got, 1);
+            let (want, _, _) = naive(&w, &b, ic, oc, 1, 1, 0, act, &input, ih, iw);
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            println!("flat act={act:?} worst {worst}");
+            assert!(worst < 1e-3, "act={act:?} max diff {worst}");
         }
     }
 }

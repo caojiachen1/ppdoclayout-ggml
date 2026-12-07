@@ -20,8 +20,90 @@ fn uninit(n: usize) -> Vec<f32> {
     v
 }
 
+/// Per-op accounting so the non-conv half of the graph can be ranked the same way the
+/// conv layers are. Dormant unless `PPDL_CPU_PROF` is set.
+pub mod oprof {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Mutex;
+
+    static ON: AtomicU8 = AtomicU8::new(2);
+    static STATS: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+    pub fn on() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            0 => false,
+            1 => true,
+            _ => {
+                let v = u8::from(std::env::var("PPDL_CPU_PROF").is_ok());
+                ON.store(v, Ordering::Relaxed);
+                v == 1
+            }
+        }
+    }
+
+    pub fn record(name: &'static str, ns: u64) {
+        let mut g = match STATS.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        match g.iter_mut().find(|e| e.0 == name) {
+            Some(e) => {
+                e.1 += 1;
+                e.2 += ns;
+            }
+            None => g.push((name, 1, ns)),
+        }
+    }
+
+    pub fn take() -> Vec<(&'static str, u64, u64)> {
+        let mut g = match STATS.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        std::mem::take(&mut *g)
+    }
+}
+
+/// Times one call of an op into the `oprof` table; free when profiling is off.
+pub struct OpTimer(Option<(&'static str, std::time::Instant)>);
+
+impl OpTimer {
+    #[inline]
+    pub fn new(name: &'static str) -> Self {
+        if oprof::on() {
+            OpTimer(Some((name, std::time::Instant::now())))
+        } else {
+            OpTimer(None)
+        }
+    }
+}
+
+impl Drop for OpTimer {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some((n, t)) = self.0 {
+            oprof::record(n, t.elapsed().as_nanos() as u64);
+        }
+    }
+}
+
+/// Ranked dump of the non-conv ops, mirroring `conv_report`.
+pub fn op_report() {
+    let mut v = oprof::take();
+    if v.is_empty() {
+        return;
+    }
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    let total: u64 = v.iter().map(|e| e.2).sum();
+    eprintln!("[ops] {} kinds  {:.1} ms total", v.len(), total as f64 / 1e6);
+    for (name, calls, ns) in v.iter().take(16) {
+        eprintln!("  {:<14} {:>5}x {:7.2} ms", name, calls, *ns as f64 / 1e6);
+    }
+}
+
 impl Clone for Tensor {
     fn clone(&self) -> Self {
+        let _p = OpTimer::new("clone");
         let n = self.data.len();
         if n < (1 << 16) {
             return Tensor { h: self.h, w: self.w, c: self.c, data: self.data.clone() };
@@ -59,6 +141,7 @@ impl Tensor {
     }
 
     pub fn add_inplace(&mut self, other: &Tensor) {
+        let _p = OpTimer::new("add_inplace");
         assert_eq!(self.data.len(), other.data.len());
         let n = self.data.len();
         let a = self.data.as_mut_ptr() as usize;
@@ -73,6 +156,7 @@ impl Tensor {
 
     /// `out = a + b`, `a` and `b` sharing shape.
     pub fn add(a: &Tensor, b: &Tensor) -> Tensor {
+        let _p = OpTimer::new("add");
         assert_eq!(a.data.len(), b.data.len());
         let n = a.data.len();
         let mut out = uninit(n);
@@ -88,6 +172,7 @@ impl Tensor {
     }
 
     pub fn scale_inplace(&mut self, s: f32) {
+        let _p = OpTimer::new("scale");
         let n = self.data.len();
         let p = self.data.as_mut_ptr() as usize;
         let chunks = n.div_ceil(1 << 15);
@@ -110,6 +195,7 @@ impl Tensor {
     }
 
     pub fn silu_inplace(&mut self) {
+        let _p = OpTimer::new("silu");
         let n = self.data.len();
         let p = self.data.as_mut_ptr() as usize;
         let chunks = n.div_ceil(1 << 14);
@@ -121,6 +207,7 @@ impl Tensor {
     }
 
     pub fn relu_inplace(&mut self) {
+        let _p = OpTimer::new("relu");
         let n = self.data.len();
         let p = self.data.as_mut_ptr() as usize;
         let chunks = n.div_ceil(1 << 15);
@@ -146,6 +233,7 @@ impl Tensor {
 
     /// Exact (erf) GELU, matching Paddle's `nn.GELU` default.
     pub fn gelu_inplace(&mut self) {
+        let _p = OpTimer::new("gelu");
         let n = self.data.len();
         let p = self.data.as_mut_ptr() as usize;
         let chunks = n.div_ceil(1 << 15);
@@ -176,6 +264,7 @@ impl Tensor {
     }
 
     pub fn sigmoid_inplace(&mut self) {
+        let _p = OpTimer::new("sigmoid");
         let n = self.data.len();
         let p = self.data.as_mut_ptr() as usize;
         let chunks = n.div_ceil(1 << 15);
@@ -203,6 +292,7 @@ impl Tensor {
 
     /// Channel-wise concat of tensors that share h and w.
     pub fn concat(parts: &[&Tensor]) -> Tensor {
+        let _p = OpTimer::new("concat");
         let h = parts[0].h;
         let w = parts[0].w;
         let rows = h * w;
@@ -230,6 +320,7 @@ impl Tensor {
 
     /// Nearest-neighbour 2x upsample.
     pub fn upsample2(&self) -> Tensor {
+        let _p = OpTimer::new("upsample2");
         let (h2, w2) = (self.h * 2, self.w * 2);
         let c = self.c;
         let mut out = uninit(h2 * w2 * c);
@@ -254,6 +345,7 @@ impl Tensor {
 
     /// 2x2 max pool with stride 2, padding the bottom/right when odd.
     pub fn maxpool2(&self) -> Tensor {
+        let _p = OpTimer::new("maxpool2");
         let h2 = self.h.div_ceil(2);
         let w2 = self.w.div_ceil(2);
         let c = self.c;
@@ -293,6 +385,7 @@ impl Tensor {
 
     /// Layer norm over the channel axis, per row.
     pub fn layer_norm_inplace(&mut self, gamma: &[f32], beta: &[f32], eps: f32) {
+        let _p = OpTimer::new("layer_norm");
         let c = self.c;
         let rows = self.rows();
         if c == 0 || rows == 0 {
@@ -311,6 +404,7 @@ impl Tensor {
 
     /// Softmax over the channel axis, per row.
     pub fn softmax_inplace(&mut self) {
+        let _p = OpTimer::new("softmax");
         let c = self.c;
         let rows = self.rows();
         if c == 0 || rows == 0 {
@@ -331,6 +425,7 @@ impl Tensor {
     /// 4 rows x 64 columns per register block: 16 accumulators, 4 broadcasts and 4 weight
     /// loads per input channel, the same shape as the conv hot loop.
     pub fn linear(&self, w: &[f32], b: &[f32], oc: usize) -> Tensor {
+        let _p = OpTimer::new("linear");
         let rows = self.rows();
         let ic = self.c;
         let ocb = oc.div_ceil(64);
@@ -375,6 +470,7 @@ impl Tensor {
 
     /// NCHW -> NHWC, as the network's input conversion.
     pub fn from_chw(chw: &[f32], h: usize, w: usize, c: usize) -> Tensor {
+        let _p = OpTimer::new("from_chw");
         let mut out = uninit(h * w * c);
         let dst = out.as_mut_ptr() as usize;
         let src = chw.as_ptr() as usize;
@@ -396,6 +492,7 @@ impl Tensor {
 
     /// Cuts a channel range out of a tensor (used by the SPP-like split).
     pub fn slice_channels(&self, start: usize, len: usize) -> Tensor {
+        let _p = OpTimer::new("slice");
         let rows = self.rows();
         let c = self.c;
         let mut out = uninit(rows * len);
@@ -654,7 +751,7 @@ unsafe fn silu_block(p: *mut f32, n: usize) {    use std::arch::x86_64::*;
 
 /// exp(x) as 2^(x*log2e); polynomial on the fractional part, ~1e-7 relative error.
 #[inline(always)]
-unsafe fn exp512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+pub(super) unsafe fn exp512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let t = _mm512_mul_ps(x, _mm512_set1_ps(std::f32::consts::LOG2_E));
     let n = _mm512_roundscale_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);

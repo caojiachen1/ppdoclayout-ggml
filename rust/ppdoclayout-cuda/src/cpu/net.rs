@@ -573,31 +573,33 @@ impl CpuNet {
                 }
             };
         }
-        let mut parts: Vec<Tensor> = Vec::with_capacity(7);
-        parts.push(x.clone());
+        // x itself is the first tap, so it never gets copied: the joined map is fed straight
+        // to the aggregating 1x1 conv, which only reads its inputs.
+        let mut owned: Vec<Tensor> = Vec::with_capacity(6);
         let mut cur = if light {
             let a = self.conv(&format!("{pfx}.l0.c1"), x)?;
             self.conv(&format!("{pfx}.l0.c2"), &a)?
         } else {
             self.conv(&format!("{pfx}.l0"), x)?
         };
+        owned.push(cur);
         for i in 1..6 {
             let it = std::time::Instant::now();
-            parts.push(cur);
-            let inp = parts.last().unwrap();
             cur = if light {
-                let a = self.conv(&format!("{pfx}.l{i}.c1"), inp)?;
+                let a = self.conv(&format!("{pfx}.l{i}.c1"), owned.last().unwrap())?;
                 self.conv(&format!("{pfx}.l{i}.c2"), &a)?
             } else {
-                self.conv(&format!("{pfx}.l{i}"), inp)?
+                self.conv(&format!("{pfx}.l{i}"), owned.last().unwrap())?
             };
+            owned.push(cur);
             if prof {
                 prof!("[i] {pfx:<10} l{i} {:6.2} ms", it.elapsed().as_secs_f64() * 1e3);
             }
         }
-        parts.push(cur);
         hb!("layers");
-        let refs: Vec<&Tensor> = parts.iter().collect();
+        let mut refs: Vec<&Tensor> = Vec::with_capacity(7);
+        refs.push(x);
+        refs.extend(owned.iter());
         let agg = self.conv_parts(&refs, &format!("{pfx}.agg0"))?;
         hb!("agg0");
         let out = self.conv(&format!("{pfx}.agg1"), &agg);
@@ -667,8 +669,9 @@ impl CpuNet {
             pv.as_ptr() as usize,
         );
         // Keys beyond a few thousand are the cross-attention case (13125
-        // tokens); split those over query blocks so all cores stay busy.
-        let nblk = if nk >= 4096 { 2 } else { 1 };
+        // tokens); split those over query blocks so all cores stay busy. The self-attention
+        // side is only eight heads, so it needs three blocks just to fill twelve threads.
+        let nblk = if nk >= 4096 { 2 } else { 3 };
         let per = t.div_ceil(nblk);
         super::pool::run(NHEAD * nblk, |task| unsafe {
             let hh = task / nblk;
@@ -713,10 +716,30 @@ impl CpuNet {
                     j += 1;
                 }
                 let mut sum = 0f32;
-                for sj in sc.iter_mut() {
-                    let e = (*sj - mx).exp();
-                    *sj = e;
-                    sum += e;
+                {
+                    // The softmax exponentials are the bulk of the self-attention work at
+                    // 300 keys (90k libm calls per layer); sixteen lanes at a time instead.
+                    use std::arch::x86_64::*;
+                    let mxv = _mm512_set1_ps(mx);
+                    let sp = sc.as_mut_ptr();
+                    let mut acc = _mm512_setzero_ps();
+                    let mut j = 0usize;
+                    while j + 16 <= nk {
+                        let e = super::tensor::exp512(_mm512_sub_ps(
+                            _mm512_loadu_ps(sp.add(j)),
+                            mxv,
+                        ));
+                        _mm512_storeu_ps(sp.add(j), e);
+                        acc = _mm512_add_ps(acc, e);
+                        j += 16;
+                    }
+                    sum = hsum512(acc);
+                    while j < nk {
+                        let e = (*sp.add(j) - mx).exp();
+                        *sp.add(j) = e;
+                        sum += e;
+                        j += 1;
+                    }
                 }
                 let inv = 1.0 / sum;
                 let dst = o.as_mut_ptr().add(i * DM + off);
@@ -1073,6 +1096,7 @@ impl CpuNet {
         dump_tensor("warp", &warp);
         if self.prof() {
             conv_report();
+            super::tensor::op_report();
             prof_flush();
         }
         Ok(Outputs {
@@ -1101,7 +1125,12 @@ unsafe fn dot32(a: *const f32, b: *const f32) -> f32 {
     let y = _mm512_mul_ps(_mm512_loadu_ps(a.add(16)), _mm512_loadu_ps(b.add(16)));
     // tree reduction; the previous store-then-scalar-sum serialised 16 dependent adds and
     // a store-forwarding stall into every single dot of every attention map
-    let v = _mm512_add_ps(x, y);
+    hsum512(_mm512_add_ps(x, y))
+}
+
+#[inline(always)]
+unsafe fn hsum512(v: std::arch::x86_64::__m512) -> f32 {
+    use std::arch::x86_64::*;
     let h = _mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps(v, 1));
     let q = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
     let q = _mm_hadd_ps(q, q);

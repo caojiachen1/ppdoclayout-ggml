@@ -104,7 +104,7 @@ impl Weights {
         }
     }
 
-    fn build(
+    pub(crate) fn build(
         tensors: Vec<TensorInfo>,
         version: i32,
         s2r_a: f32,
@@ -254,17 +254,8 @@ fn is_onnx(b: &[u8]) -> bool {
 }
 
 impl Weights {
-    fn from_onnx(_mmap: Mmap) -> Result<Self> {
-        // The official .onnx is a Paddle deploy graph, not a weight container:
-        // its initializers are stored in unnamed `Constant` nodes, 12 of its
-        // convolutions carry weights that do not correspond one to one with the
-        // checkpoint, and 12 more 1x1 convolutions are exported as MatMul. It
-        // cannot be loaded as a set of tensors for this engine; convert it once
-        // with scripts/convert_v4.py instead.
-        bail!(
-            "ONNX is a Paddle deploy graph, not a weight container; \
-             convert it with scripts/convert_v4.py and load the GGUF"
-        )
+    fn from_onnx(mmap: Mmap) -> Result<Self> {
+        crate::onnx::weights(&mmap)
     }
 }
 

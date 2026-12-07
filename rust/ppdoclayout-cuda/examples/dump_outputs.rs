@@ -62,10 +62,11 @@ fn main() -> Result<()> {
     let t = Instant::now();
     if backend == "cpu" {
         let net = CpuNet::load(&model)?;
+        let load = t.elapsed().as_secs_f64() * 1000.0;
         let o = net.forward(&img)?;
         println!(
-            "cpu forward {:.1} ms  logits {} boxes {} rel {} roor {} warp {}",
-            t.elapsed().as_secs_f64() * 1000.0,
+            "cpu load {load:.1} ms  forward {:.1} ms  logits {} boxes {} rel {} roor {} warp {}",
+            t.elapsed().as_secs_f64() * 1000.0 - load,
             o.logits.len(),
             o.boxes.len(),
             o.rel.len(),

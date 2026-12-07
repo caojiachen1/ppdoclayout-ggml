@@ -47,27 +47,35 @@ every layer is repacked into the same bank from the same f32 values.
 | --- | --- | --- | --- |
 | `.gguf` | mmap, BN already folded by `scripts/convert_v4.py` | reference | reference |
 | `.safetensors` | mmap + header decode, names mapped by the converter's rename table, BN folded at load in f64 | 522/522 bit-identical | `rel_l2 = 0` on all five outputs |
-| `.onnx` | rejected, see below | — | — |
+| `.onnx` | protobuf graph decode, BN folded at load, fused branches kept fused | 464/464 bit-identical, 12 fused blocks equal as a sum | `rel_l2 <= 1.6e-06` |
 
-Loading the official safetensors costs ~60 ms more than the GGUF (149 ms vs
-89 ms for the full engine load including repacking) because every tensor is
-materialised into an arena instead of being read lazily from the mapping. The
-first inference after load is the same speed; measured forward time is
-unchanged.
+The official `.onnx` is a Paddle deploy graph rather than a tensor list: 6759
+nodes, no initializers (weights sit in unnamed `Constant` nodes), 122 `MatMul`,
+98 unfolded `BatchNormalization` nodes, and six post-processed outputs. Reading
+it means reading the graph, so `onnx.rs` decodes the protobuf wire format
+directly, follows the constant sub-graphs the exporter left behind
+(`Identity`, `Slice`, `Reshape`, `Concat`), folds every convolution with the
+batch norm that follows it at the same `1e-5` the converter uses, and takes each
+bias from either the batch norm or the separate `Add` the export wrote instead.
+Twelve bottlenecks are two parallel convolutions in the checkpoint and a single
+fused 3x3 in the graph; the graph's form is kept (the 1x1 branch is zero) so the
+engine evaluates the export's own numbers rather than a re-derivation.
 
-`.onnx` is not a weight container here. The official export is a Paddle deploy
-graph: 6759 nodes, zero initializers (all weights live in unnamed `Constant`
-nodes named after Paddle's counters), 122 `MatMul` of which 12 are 1x1
-convolutions, 98 `BatchNormalization` nodes that are not folded, and six
-post-processed outputs. 102 of its 114 convolutions match the checkpoint
-bit-for-bit, but the remaining 12 carry weights that match no checkpoint tensor
-and no linear combination of them, so they cannot be placed in the engine's
-layers. Run `scripts/convert_v4.py` once and load the GGUF instead.
+The name of each tensor is not inferable from the graph -- Paddle calls
+everything `conv2d.37.0` -- so `src/onnx_map.tsv` records which node each engine
+tensor comes from; `scripts/onnx_map.py` derives that table and is the only
+place the correspondence is stated. Because the export folded 12 pairs into one
+convolution, the ONNX path cannot be bit-identical to the checkpoint it was
+folded from: the fused weights themselves differ by ~6e-08 relative, which
+carries through to 1.6e-06 on the logits. Loading costs ~160 ms more than the
+GGUF because the 137 MB of weights are decoded and repacked instead of mapped;
+measured forward time is unchanged.
+
 
 ## Layout
 
 - `weights.rs` — format-independent tensor table: GGUF, safetensors (rename +
-  batch-norm folding), ONNX detection
+  batch-norm folding), ONNX (graph decode, folded pairs, name table)
 - `gpu.rs` — context/stream/cuBLAS, NVRTC kernel registry (sm_120), arena, GEMM helpers,
   CUDA graph capture/replay
 - `kernels.cu` — kernels: attention (tiled flash), im2col (stride-2 / dilated), depthwise,

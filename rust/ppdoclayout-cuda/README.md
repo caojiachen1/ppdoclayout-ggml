@@ -131,7 +131,7 @@ stays for machines with a GPU.
 Build/run:
 
 ```sh
-cargo test --release --lib cpu:: -- --nocapture --test-threads=1   # 23 tests
+cargo test --release --lib cpu:: -- --nocapture --test-threads=1   # 24 tests
 cargo run --release --example dump_outputs -- --backend cpu \
   -m <path to PP-DocLayoutV4-f32.gguf> -i <abs path to a 3x800x800 .bin> -o dump_cpu
 ```
@@ -150,6 +150,13 @@ float rounding, the 5 graph outputs differ by at most 2.1e-3 (`rel`), 1.0e-3 (`r
 similarity 1.000000, and `centers` is bit-identical. Nothing is quantised — both sides
 run FP32, so the residual is accumulation order.
 
+That agreement is a test, not a claim: `cpu::net::tests::matches_the_cuda_oracle` pushes the
+pinned fixture `bench/inputs/formula_proof_p0.bin` through the graph and compares eight
+sampled values plus the L1 mass of all five outputs against what the CUDA backend produced
+for the same input, at 4e-4 relative. The window is deliberately narrow — the bf16 path
+moves `logits` by 0.5, so `PPDL_CPU_BF16=1` trips the gate on its first tensor — and it
+costs 0.3 s, which is cheap enough to keep in the default suite.
+
 ### Performance (Ryzen 7 9800X3D, 8C/16T, same input, interleaved runs)
 
 | Path | min (ms) | p50 (ms) |
@@ -165,15 +172,28 @@ versus 30-50 ms there, because a 224-layer graph with 500 pool barriers tracks a
 desktop more evenly than 1478 separate ORT nodes.
 
 That is the like-for-like comparison: the app builds its session with a plain
-`Session::builder()` and never sets intra-op threads, so ORT runs its default 8. Given 16
-threads by hand it reaches 160-176 ms, and this crate does not follow it there — at 8
-threads it measures 208-212, at 12 (the default) 174-183, at 16 185-189, so the kernel is
-already at 76% of the FP32 FMA ceiling and SMT only adds cache pressure. Per node, not one
-ORT convolution is faster: 100x100x256 k3 9.32 ms against 6.8, 50x50x2176 k1 4.47 against
-3.5, 25x25x3328 k1 3.55 against 3.0, 100x100x704 k1 2.93 against 1.9. ORT's own profile
-(`Conv` 126 ms over 113 nodes, `MatMul`+`FusedMatMul` 25, `Add`+`Mul`+`Concat`+`Transpose`
-32, `GridSample` 13) is unfused glue on top of an `nchwc` blocked layout, which is the same
-thing this executor does with `PackedConv` and its conv epilogue.
+`Session::builder()` and never sets intra-op threads, so ORT runs its default 8. Handing it
+16 by hand buys nothing — measured in one window this round, 16 threads reads 197-212 ms
+against 189-213 for 8, inside the run-to-run spread, because its convs already occupy every
+core. This crate does not follow it to 16 either: at 8 threads it measures 208-212, at 12
+(the default) 174-183, at 16 185-189, so the kernel is already at 76% of the FP32 FMA
+ceiling and SMT only adds cache pressure. Per node, not one ORT convolution is faster:
+100x100x256 k3 9.32 ms against 6.8, 50x50x2176 k1 4.47 against 3.5, 25x25x3328 k1 3.55
+against 3.0, 100x100x704 k1 2.93 against 1.9. ORT's own profile (`Conv` 129 ms over 113
+nodes, `MatMul`+`FusedMatMul` 26, `Add`+`Mul`+`Concat`+`Transpose` 32, `GridSample` 14,
+`ReorderInput`+`ReorderOutput` 5) is unfused glue on top of an `nchwc` blocked layout,
+which is the same thing this executor does with `PackedConv` and its conv epilogue.
+
+#### Task split: rows x output-channel blocks
+
+A layer used to be split by output rows alone, which starves the shallow ones: 25 rows over
+12 workers is two full rounds plus a one-row tail, and 50 rows in two-row bands is the same
+25 tasks. The task space is now `bands x ceil(oc/64)` with the band count picked so the
+product lands near 48, which balances the tail and cuts weight traffic at the same time — a
+task streams one 64-channel block instead of the whole filter bank. Paired A/B, five rounds
+alternating the two binaries in one window: 198 / 193 / 200 / 212 / 190 ms before against
+194 / 184 / 194 / 185 / 183 after, **~6% off**, and the fused `forward_parts` 1x1s get the
+same treatment.
 
 Where the ~180 ms goes (`PPDL_CPU_PROF=1`): backbone 85-93, FPN/PAN 56, decoder 21, input
 stem 6, warp and ordering 3.5. 141 ms of it is 224 conv layers; the remaining ~39 ms is 108

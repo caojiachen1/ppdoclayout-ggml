@@ -228,6 +228,12 @@ fn bands() -> usize {
     })
 }
 
+/// How many independent tasks a kernel should aim for: enough to cover every worker a few
+/// times over, so a task that lands on a slow cache slice cannot set the wall time.
+pub fn ideal_tasks() -> usize {
+    threads() * bands()
+}
+
 /// Runs `f(0..n)` across the pool. The calling thread takes work too.
 pub fn run<F>(n: usize, f: F)
 where

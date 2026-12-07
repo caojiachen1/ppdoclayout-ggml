@@ -150,6 +150,19 @@ impl PackedConv {
         (oh, ow)
     }
 
+    /// Row bands that keep `bands * ocb` near the pool's ideal task count.
+    ///
+    /// Splitting a layer by rows alone leaves a shallow one starved: 25 output rows over 12
+    /// workers is two full rounds plus a one-row tail, and 50 rows in two-row bands is the
+    /// same 25 tasks. Splitting the channel blocks out as well turns the same layer into
+    /// `bands * ocb` tasks, and it also cuts the weight traffic, since a task then streams
+    /// one 64-channel block instead of the whole filter bank.
+    fn plan(oh: usize, ocb: usize) -> (usize, usize) {
+        let bands = (super::pool::ideal_tasks() / ocb.max(1)).max(1).min(oh);
+        let grain = oh.div_ceil(bands);
+        (grain, oh.div_ceil(grain))
+    }
+
     pub fn forward(&self, input: &[f32], ih: usize, iw: usize, out: &mut [f32], _threads: usize) {
         let (oh, ow) = self.out_hw(ih, iw);
         assert_eq!(out.len(), oh * ow * self.oc, "output buffer size");
@@ -158,7 +171,15 @@ impl PackedConv {
         // The flat 1x1 case keeps the f32 row-tiled kernel: it is already the fastest
         // shape in the graph and a pair packing pass would not pay for itself.
         let flat = ow == 1 && self.k == 1 && self.stride == 1 && self.pad == 0;
-        if self.bf16 && !flat {
+        let ocb = self.oc.div_ceil(64);
+        if flat {
+            super::pool::run_chunked(oh, |y0, y1| unsafe {
+                let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
+                self.rows_flat(input, ih, iw, ow, o, y0, y1, ocb);
+            });
+            return;
+        }
+        if self.bf16 {
             let half = self.ic / 2;
             let mut pairs: Vec<u32> = Vec::with_capacity(ih * iw * half);
             unsafe {
@@ -166,66 +187,97 @@ impl PackedConv {
                 pack_pairs(input, &mut pairs);
             }
             let src = pairs.as_ptr() as usize;
-            super::pool::run_chunked(oh, |y0, y1| unsafe {
+            let (grain, nbands) = Self::plan(oh, ocb);
+            super::pool::run(nbands * ocb, |t| unsafe {
                 let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
                 let p = std::slice::from_raw_parts(src as *const u32, ih * iw * half);
-                self.rows16(p, ih, iw, ow, o, y0, y1);
+                let (b, k) = (t / nbands, t % nbands);
+                let (y0, y1) = (k * grain, ((k + 1) * grain).min(oh));
+                self.rows_band16(p, ih, iw, ow, o, y0, y1, b);
             });
             return;
         }
-        // one contiguous row band per thread: the filter bank for an output-channel block
-        // then stays in L2 for the whole band instead of being re-streamed per row
-        super::pool::run_chunked(oh, |y0, y1| unsafe {
+        // one contiguous row band per task: the filter block for one group of 64 output
+        // channels then stays in L2 for the whole band instead of being re-streamed per row
+        let (grain, nbands) = Self::plan(oh, ocb);
+        super::pool::run(nbands * ocb, |t| unsafe {
             let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
-            self.rows(input, ih, iw, oh, ow, o, y0, y1);
+            let (b, k) = (t / nbands, t % nbands);
+            let (y0, y1) = (k * grain, ((k + 1) * grain).min(oh));
+            self.rows_band(input, ih, iw, ow, o, y0, y1, b);
         });
     }
 
+    /// One output-channel block over one row band.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn rows(
+    unsafe fn rows_band(
         &self,
         input: &[f32],
         ih: usize,
         iw: usize,
-        oh: usize,
         ow: usize,
         out: &mut [f32],
         y0: usize,
         y1: usize,
+        b: usize,
     ) {
-        let ocb = self.oc.div_ceil(64);
-        // A 1x1 projection onto a single-column tensor is a plain matmul over rows. The
-        // column kernel degenerates to one pixel per call there, so it reloads the whole
-        // filter bank for every row; tiling over rows instead shares one weight load
-        // between four of them.
-        if ow == 1 && self.k == 1 && self.stride == 1 && self.pad == 0 {
-            for b in 0..ocb {
-                let mut y = y0;
-                while y + 4 <= y1 {
-                    self.block4_rows(input, out, y, b);
-                    y += 4;
-                }
-                while y < y1 {
-                    self.block1::<4>(input, ih, iw, ow, out, y, 0, b);
-                    y += 1;
-                }
-            }
-            return;
-        }
-        // output-channel block outermost: one 3x3 filter bank stays resident in L2 while the
-        // thread walks its rows, instead of streaming the whole bank once per pixel group.
         // A block that is not full (48 channels, say) only needs three of the four
         // accumulators, and the padded lanes would otherwise burn a quarter of the FMAs.
+        let jn = self.oc.saturating_sub(b * 64).min(64).div_ceil(16);
+        match jn {
+            0 => {}
+            1 => self.rows_block::<1>(input, ih, iw, ow, out, y0, y1, b),
+            2 => self.rows_block::<2>(input, ih, iw, ow, out, y0, y1, b),
+            3 => self.rows_block::<3>(input, ih, iw, ow, out, y0, y1, b),
+            _ => self.rows_block::<4>(input, ih, iw, ow, out, y0, y1, b),
+        }
+    }
+
+    unsafe fn rows_band16(
+        &self,
+        input: &[u32],
+        ih: usize,
+        iw: usize,
+        ow: usize,
+        out: &mut [f32],
+        y0: usize,
+        y1: usize,
+        b: usize,
+    ) {
+        let jn = self.oc.saturating_sub(b * 64).min(64).div_ceil(16);
+        match jn {
+            0 => {}
+            1 => self.rows_block16::<1>(input, ih, iw, ow, out, y0, y1, b),
+            2 => self.rows_block16::<2>(input, ih, iw, ow, out, y0, y1, b),
+            3 => self.rows_block16::<3>(input, ih, iw, ow, out, y0, y1, b),
+            _ => self.rows_block16::<4>(input, ih, iw, ow, out, y0, y1, b),
+        }
+    }
+
+    /// Flat projection: a plain matmul over rows, four rows per pass through the weights.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows_flat(
+        &self,
+        input: &[f32],
+        ih: usize,
+        iw: usize,
+        ow: usize,
+        out: &mut [f32],
+        y0: usize,
+        y1: usize,
+        ocb: usize,
+    ) {
         for b in 0..ocb {
-            let jn = self.oc.saturating_sub(b * 64).min(64).div_ceil(16);
-            match jn {
-                1 => self.rows_block::<1>(input, ih, iw, ow, out, y0, y1, b),
-                2 => self.rows_block::<2>(input, ih, iw, ow, out, y0, y1, b),
-                3 => self.rows_block::<3>(input, ih, iw, ow, out, y0, y1, b),
-                _ => self.rows_block::<4>(input, ih, iw, ow, out, y0, y1, b),
+            let mut y = y0;
+            while y + 4 <= y1 {
+                self.block4_rows(input, out, y, b);
+                y += 4;
+            }
+            while y < y1 {
+                self.block1::<4>(input, ih, iw, ow, out, y, 0, b);
+                y += 1;
             }
         }
-        let _ = oh;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -267,29 +319,6 @@ impl PackedConv {
     // Same tiling as the f32 kernels, one input channel pair at a time:
     // `vdpbf16ps` multiplies the two bf16 halves of each lane and accumulates in f32, so
     // a 64-lane weight load covers 128 multiply-adds instead of 64.
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn rows16(
-        &self,
-        input: &[u32],
-        ih: usize,
-        iw: usize,
-        ow: usize,
-        out: &mut [f32],
-        y0: usize,
-        y1: usize,
-    ) {
-        let ocb = self.oc.div_ceil(64);
-        for b in 0..ocb {
-            let jn = self.oc.saturating_sub(b * 64).min(64).div_ceil(16);
-            match jn {
-                1 => self.rows_block16::<1>(input, ih, iw, ow, out, y0, y1, b),
-                2 => self.rows_block16::<2>(input, ih, iw, ow, out, y0, y1, b),
-                3 => self.rows_block16::<3>(input, ih, iw, ow, out, y0, y1, b),
-                _ => self.rows_block16::<4>(input, ih, iw, ow, out, y0, y1, b),
-            }
-        }
-    }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn rows_block16<const J: usize>(
@@ -590,80 +619,83 @@ impl PackedConv {
         let ic: usize = pts.iter().map(|(_, c)| *c).sum();
         assert_eq!(ic, self.ic, "parts describe {ic} channels, weights want {}", self.ic);
         let pts: &[(usize, usize)] = &pts;
-        super::pool::run_chunked(ih, |y0, y1| unsafe {
+        let ocb = self.oc.div_ceil(64);
+        let (grain, nbands) = Self::plan(ih, ocb);
+        super::pool::run(nbands * ocb, |t| unsafe {
             let o = std::slice::from_raw_parts_mut(addr as *mut f32, total);
-            self.rows_parts(pts, iw, npx, o, y0, y1);
+            let (b, k) = (t / nbands, t % nbands);
+            let (y0, y1) = (k * grain, ((k + 1) * grain).min(ih));
+            self.rows_parts(pts, iw, npx, o, y0, y1, b);
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn rows_parts(
         &self,
         parts: &[(usize, usize)],
         iw: usize,
-        npx: usize,
+        _npx: usize,
         out: &mut [f32],
         y0: usize,
         y1: usize,
+        b: usize,
     ) {
-        let ocb = self.oc.div_ceil(64);
-        for b in 0..ocb {
-            let wb = self.w.as_ptr().add(b * self.ic * 64);
-            for y in y0..y1 {
-                let mut x = 0usize;
-                while x + 4 <= iw {
-                    let mut acc = [[_mm512_setzero_ps(); 4]; 4];
-                    let mut icb = 0usize;
-                    for &(pp, pc) in parts {
-                        let src = std::slice::from_raw_parts(pp as *const f32, npx * pc);
-                        for c in 0..pc {
-                            let s = src.as_ptr().add((y * iw + x) * pc + c);
-                            let wp = wb.add((icb + c) * 64);
-                            let w0 = _mm512_loadu_ps(wp);
-                            let w1 = _mm512_loadu_ps(wp.add(16));
-                            let w2 = _mm512_loadu_ps(wp.add(32));
-                            let w3 = _mm512_loadu_ps(wp.add(48));
-                            for i in 0..4 {
-                                let xv = _mm512_set1_ps(*s.add(i * pc));
-                                acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
-                                acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
-                                acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
-                                acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
-                            }
-                        }
-                        icb += pc;
-                    }
-                    for i in 0..4 {
-                        for j in 0..4 {
-                            let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
-                            let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
-                            let off = (y * iw + x + i) * self.oc + b * 64 + j * 16;
-                            store16(out.as_mut_ptr().add(off), a, self.oc.saturating_sub(b * 64 + j * 16));
+        let wb = self.w.as_ptr().add(b * self.ic * 64);
+        for y in y0..y1 {
+            let mut x = 0usize;
+            while x + 4 <= iw {
+                let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+                let mut icb = 0usize;
+                for &(pp, pc) in parts {
+                    let src = pp as *const f32;
+                    for c in 0..pc {
+                        let s = src.add((y * iw + x) * pc + c);
+                        let wp = wb.add((icb + c) * 64);
+                        let w0 = _mm512_loadu_ps(wp);
+                        let w1 = _mm512_loadu_ps(wp.add(16));
+                        let w2 = _mm512_loadu_ps(wp.add(32));
+                        let w3 = _mm512_loadu_ps(wp.add(48));
+                        for i in 0..4 {
+                            let xv = _mm512_set1_ps(*s.add(i * pc));
+                            acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
+                            acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
+                            acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
+                            acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
                         }
                     }
-                    x += 4;
+                    icb += pc;
                 }
-                while x < iw {
-                    let mut acc = [_mm512_setzero_ps(); 4];
-                    let mut icb = 0usize;
-                    for &(pp, pc) in parts {
-                        let src = std::slice::from_raw_parts(pp as *const f32, npx * pc);
-                        for c in 0..pc {
-                            let xv = _mm512_set1_ps(*src.as_ptr().add((y * iw + x) * pc + c));
-                            let wp = wb.add((icb + c) * 64);
-                            for j in 0..4 {
-                                acc[j] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(j * 16)), acc[j]);
-                            }
-                        }
-                        icb += pc;
-                    }
-                    let base = (y * iw + x) * self.oc + b * 64;
+                for i in 0..4 {
                     for j in 0..4 {
                         let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
-                        let a = apply_act(_mm512_add_ps(acc[j], bias), self.act);
-                        store16(out.as_mut_ptr().add(base + j * 16), a, self.oc.saturating_sub(b * 64 + j * 16));
+                        let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
+                        let off = (y * iw + x + i) * self.oc + b * 64 + j * 16;
+                        store16(out.as_mut_ptr().add(off), a, self.oc.saturating_sub(b * 64 + j * 16));
                     }
-                    x += 1;
                 }
+                x += 4;
+            }
+            while x < iw {
+                let mut acc = [_mm512_setzero_ps(); 4];
+                let mut icb = 0usize;
+                for &(pp, pc) in parts {
+                    let src = pp as *const f32;
+                    for c in 0..pc {
+                        let xv = _mm512_set1_ps(*src.add((y * iw + x) * pc + c));
+                        let wp = wb.add((icb + c) * 64);
+                        for j in 0..4 {
+                            acc[j] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(j * 16)), acc[j]);
+                        }
+                    }
+                    icb += pc;
+                }
+                let base = (y * iw + x) * self.oc + b * 64;
+                for j in 0..4 {
+                    let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
+                    let a = apply_act(_mm512_add_ps(acc[j], bias), self.act);
+                    store16(out.as_mut_ptr().add(base + j * 16), a, self.oc.saturating_sub(b * 64 + j * 16));
+                }
+                x += 1;
             }
         }
     }

@@ -1384,6 +1384,104 @@ mod tests {
         Some(CpuNet::load(p).expect("load"))
     }
 
+    /// The numeric oracle: the outputs of the shipped graph on a pinned input, reduced to
+    /// eight sampled values per tensor plus the L1 mass.
+    ///
+    /// The reference is what the CUDA backend produced for the same input
+    /// (`bench/inputs/formula_proof_p0.bin`). Against it the f32 executor sits at 1e-5
+    /// relative on the sampled values, so the tolerance is 4e-4 relative with a 1e-4
+    /// absolute floor: wide enough for f32 reassociation, narrow enough that a
+    /// lower-precision kernel fails loudly — the bf16 path moves `logits` by 0.5, four
+    /// orders of magnitude past this gate.
+    #[test]
+    fn matches_the_cuda_oracle() {
+        let Some(net) = model() else { return };
+        // the fixtures live at the repository root, two levels above this crate
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let p = root.join("../../bench/inputs/formula_proof_p0.bin");
+        let Ok(raw) = std::fs::read(&p) else {
+            println!("skip: {} not readable", p.display());
+            return;
+        };
+        let img: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert_eq!(img.len(), 3 * IMG * IMG, "oracle input is 3x800x800 f32");
+        let o = net.forward(&img).expect("forward");
+
+        // (name, tensor, sample indices, reference at those indices, reference L1 mass)
+        let cases: [(&str, &[f32], [usize; 8], [f64; 8], f64); 5] = [
+            (
+                "logits",
+                &o.logits,
+                [0, 1071, 2143, 3214, 4285, 5356, 6428, 7499],
+                [
+                    -7.845684052e+00, -6.493299007e+00, -5.985077858e+00, -5.290229797e+00,
+                    -7.942577362e+00, -7.131295204e+00, -8.154199600e+00, -8.337473869e+00,
+                ],
+                5.216098287e+04,
+            ),
+            (
+                "boxes",
+                &o.boxes,
+                [0, 428, 857, 1285, 1714, 2142, 2571, 2999],
+                [
+                    4.928124249e-01, 4.917146564e-01, 8.820268512e-01, 1.134804487e-01,
+                    9.690338373e-01, 3.279059827e-01, 3.274391592e-01, 8.820201755e-01,
+                ],
+                1.469695690e+03,
+            ),
+            (
+                "rel",
+                &o.rel,
+                [0, 12857, 25714, 38571, 51428, 64285, 77142, 89999],
+                [
+                    0.000000000e+00, -6.629464149e+00, 1.135359192e+01, -1.067010045e+00,
+                    1.067010045e+00, -1.135359192e+01, 6.629464149e+00, 0.000000000e+00,
+                ],
+                5.520064185e+05,
+            ),
+            (
+                "roor",
+                &o.roor,
+                [0, 12857, 25714, 38571, 51428, 64285, 77142, 89999],
+                [
+                    -9.998724609e+03, -4.152310848e+00, 2.626466990e+00, 1.374586344e+00,
+                    1.505464077e+00, -2.921326876e+00, -5.857594311e-02, -9.998818359e+03,
+                ],
+                3.150896163e+06,
+            ),
+            (
+                "warp",
+                &o.warp,
+                [0, 31786, 63571, 95357, 127142, 158928, 190713, 222499],
+                [
+                    -4.638192177e+00, -1.365402699e+00, 1.146380186e+00, 1.385134220e+00,
+                    -6.276595592e+00, 2.769032001e+00, 3.172358036e+00, 1.999165535e+00,
+                ],
+                9.771457832e+05,
+            ),
+        ];
+
+        let mut bad = Vec::new();
+        for (name, got, idx, want, want_l1) in cases {
+            assert_eq!(got.len(), idx[7] + 1, "{name}: tensor size");
+            for (k, (i, w)) in idx.iter().zip(want).enumerate() {
+                let g = got[*i] as f64;
+                let tol = 4e-4 * w.abs() + 1e-4;
+                if (g - w).abs() > tol {
+                    bad.push(format!("{name}[{i}] sample{k}: {g:.6e} vs {w:.6e}"));
+                }
+            }
+            let l1: f64 = got.iter().map(|v| (*v as f64).abs()).sum();
+            if (l1 - want_l1).abs() > 4e-4 * want_l1 {
+                bad.push(format!("{name} l1: {l1:.6e} vs {want_l1:.6e}"));
+            }
+        }
+        assert!(bad.is_empty(), "numeric oracle mismatch:\n  {}", bad.join("\n  "));
+    }
+
     #[test]
     fn pool_and_pad_shapes() {
         let t = Tensor::from_vec(2, 2, 1, vec![1., 2., 3., 4.]);

@@ -121,3 +121,56 @@ achievable average is ~16 TF — 8.5 ms. Reaching 6.3 ms needs ~21.6 TF, which o
 tensor-core path provides. Options left for FP32: a hand-written split-K SGEMM for the
 2500x192x512 1x1 convolutions (cuBLAS uses too few CTAs there), or fusing bias/act into
 the GEMM epilogue.
+
+## CPU executor (`src/cpu`)
+
+A second backend with no CUDA and no ONNX Runtime: `Net::load` reads the same GGUF and
+runs the whole graph on AVX-512. This is the backend the app ships by default; the CUDA path
+stays for machines with a GPU.
+
+Build/run:
+
+```sh
+cargo test --release --lib cpu:: -- --nocapture --test-threads=1   # 19 tests
+cargo run --release --example dump_outputs -- --backend cpu \
+  -m <path to PP-DocLayoutV4-f32.gguf> -i <abs path to a 3x800x800 .bin> -o dump_cpu
+```
+
+`PPDL_CPU_PROF=1` prints per-stage timings, the 28 slowest conv layers and an operator
+table; `PPDL_CPU_THREADS`, `PPDL_BANDS` and `PPDL_CPU_DUMP` override the thread count,
+the row-band count and dump a tensor directory.
+
+### Numerics
+
+Checked against the CUDA backend on the same input, layer by layer
+(`dump_outputs --backend cuda` vs `--backend cpu`): backbone/FPN/decoder stages agree to
+float rounding, the 5 graph outputs differ by at most 2.1e-3 (`rel`), 1.0e-3 (`roor`),
+3.0e-4 (`logits`), 4.8e-4 (`warp`) and 2.1e-5 (`boxes`); every output has cosine
+similarity 1.000000, and `centers` is bit-identical. Nothing is quantised — both sides
+run FP32, so the residual is accumulation order.
+
+### Performance (Ryzen 7 9800X3D, 8C/16T, same input, interleaved runs)
+
+| Path | p50 (ms) | min (ms) |
+|---|---|---|
+| ONNX Runtime CPU EP, `infer` incl. decode | 202–204 | 199–202 |
+| this crate, CPU executor, `forward` | 176–192 | 171–176 |
+| this crate, `forward` + `post::run_data` | 178–194 | 173–178 |
+
+Roughly **12% faster end-to-end than ORT** on the same page, and the two numbers cover the
+same work: ORT's `infer` runs its session and then the same `post.rs` decode. Both sides
+move by ±10 ms run to run because the measurement is on a desktop with other processes
+live, so the comparison has to be interleaved and repeated, never taken from a single run.
+
+Where the 176 ms goes (`PPDL_CPU_PROF=1`): backbone 85, FPN/PAN 52, decoder 18, input
+stem/neck 7, warp and ordering 3.5. 133 ms of it is 224 conv layers; the remaining ~43 ms
+is 108 `linear` calls (17, of which the six 13125x256 value projections are 10), concat
+and copies (6), and the attention softmax plus deform/order heads.
+
+The 3x3 kernels reach 836 GFLOPS on the 100x100x256 shape, i.e. 76% of this part's 1.1 T
+MAC/s FP32 ceiling, so the convolution side is done. Two attempts to go past it are
+recorded here so they are not repeated: Winograd F(2x2,3x3) is slower end to end (the
+input/output transforms cost more than the 2.25x MAC saving buys at 256 channels), and
+fusing the RepVGG 1x1 branch into the 3x3 kernel doubles the kernel footprint and spills
+the accumulator block out of registers (fpn1 29 -> 40 ms).
+

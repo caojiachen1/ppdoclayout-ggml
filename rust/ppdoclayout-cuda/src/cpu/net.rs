@@ -1451,6 +1451,30 @@ mod tests {
             times[0],
             times[times.len() / 2]
         );
+        // Decode on top of the graph, so the number is comparable with an end-to-end
+        // baseline that also pays for its own postprocess.
+        let centers = vec![0.5f32; 64];
+        let mut post = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let _ = crate::post::run_data(
+                &o.logits,
+                &o.boxes,
+                &o.rel,
+                &o.roor,
+                &o.warp,
+                &centers,
+                std::path::Path::new("."),
+                IMG,
+                IMG,
+                0.02,
+                false,
+            )
+            .expect("post");
+            post.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        post.sort_by(|a, b| a.total_cmp(b));
+        println!("post {:.1} ms min / {:.1} ms median (5 runs)", post[0], post[post.len() / 2]);
         println!("  logits {} boxes {} rel {} warp {}", o.logits.len(), o.boxes.len(), o.rel.len(), o.warp.len());
     }
 }

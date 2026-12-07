@@ -215,6 +215,15 @@ fn specs() -> Vec<Spec> {
 
 impl CpuNet {
     pub fn load(path: &Path) -> Result<Self> {
+        // The kernels are written with AVX-512 intrinsics. A build that does not
+        // enable those features still runs, but rustc cannot inline the intrinsics
+        // and the whole graph lands ~25x slower, so say it out loud instead of
+        // leaving a silently degraded binary in place.
+        #[cfg(not(target_feature = "avx512f"))]
+        eprintln!(
+            "[ppdl] warning: built without AVX-512; the CPU executor will be ~25x slower. \
+             Build with RUSTFLAGS=\"-C target-cpu=native\"."
+        );
         let g = Gguf::open(path)?;
         if g.version != 4 {
             bail!("CPU engine supports V4 only (gguf says v{})", g.version);

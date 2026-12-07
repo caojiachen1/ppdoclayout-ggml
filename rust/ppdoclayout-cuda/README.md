@@ -12,8 +12,16 @@ GEMMs, captured into a CUDA graph.
 ## Build
 
 ```sh
-cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
+
+The flag is not optional for the CPU executor: its AVX-512 intrinsics only inline
+into a function that has the same target features, and a build without them turns
+every intrinsic into an out-of-line call, which measures **4377 ms** for the graph
+against **176 ms** with them. `CpuNet::load` prints a warning when the binary was
+built without AVX-512 so a degraded build cannot ship quietly. Consumers set this
+in their own `.cargo/config.toml`; `ppdoclayout-cuda` is pulled as a git
+dependency, and Cargo ignores a dependency's build configuration.
 
 ## Run
 

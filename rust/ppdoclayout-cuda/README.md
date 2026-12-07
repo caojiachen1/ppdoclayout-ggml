@@ -131,14 +131,15 @@ stays for machines with a GPU.
 Build/run:
 
 ```sh
-cargo test --release --lib cpu:: -- --nocapture --test-threads=1   # 19 tests
+cargo test --release --lib cpu:: -- --nocapture --test-threads=1   # 23 tests
 cargo run --release --example dump_outputs -- --backend cpu \
   -m <path to PP-DocLayoutV4-f32.gguf> -i <abs path to a 3x800x800 .bin> -o dump_cpu
 ```
 
 `PPDL_CPU_PROF=1` prints per-stage timings, the 28 slowest conv layers and an operator
-table; `PPDL_CPU_THREADS`, `PPDL_BANDS` and `PPDL_CPU_DUMP` override the thread count,
-the row-band count and dump a tensor directory.
+table; `PPDL_CPU_THREADS`, `PPDL_BANDS`, `PPDL_CPU_DUMP` and `PPDL_CPU_BF16` override the
+thread count, the row-band count, dump a tensor directory and switch the 3x3 layers to
+bf16 (see below).
 
 ### Numerics
 
@@ -149,32 +150,35 @@ float rounding, the 5 graph outputs differ by at most 2.1e-3 (`rel`), 1.0e-3 (`r
 similarity 1.000000, and `centers` is bit-identical. Nothing is quantised — both sides
 run FP32, so the residual is accumulation order.
 
-### Performance (Ryzen 7 9800X3D, 8C/16T, same input, 16 interleaved runs)
+### Performance (Ryzen 7 9800X3D, 8C/16T, same input, interleaved runs)
 
 | Path | min (ms) | p50 (ms) |
 |---|---|---|
-| ONNX Runtime CPU EP, `infer` incl. decode | 183–202 | 168–219 |
-| this crate, CPU executor, `forward` | 171–234 | 175–250 |
-| this crate, `forward` + `post::run_data` | 173–236 | 177–252 |
+| ONNX Runtime CPU EP, `session` only, 8 threads (its default) | 167–214 | 186–217 |
+| this crate, CPU executor, `forward` | 174–183 | 177–189 |
 
-Median across the whole sample set: **203.6 ms for ORT against 184 ms here**, i.e. ~10%
-faster end to end. The two rows cover the same work — ORT's `infer` runs its session and
-then the same `post.rs` decode, which costs 2.0 ms on this part.
+Six paired rounds, each starting the two processes back to back so they see the same
+machine state: ORT's `session` p50 reads 185.8 / 213.4 / 206.5 / 204.8 / 207.9 / 216.9
+against this crate's per-window minimum of 183 / 180 / 180 / 174 / 181 / 180. Median of the
+p50s **206 ms for ORT against ~184 ms here, 11% ahead**, and the spread is 4-9 ms here
+versus 30-50 ms there, because a 224-layer graph with 500 pool barriers tracks a busy
+desktop more evenly than 1478 separate ORT nodes.
 
-A later window, four interleaved rounds at 8% load: ORT p50 211–217 ms (min 209–214), this
-crate 174–185 ms forward (min) and 181–196 ms median, so 12% ahead on the median and 16% on
-the best run.
+That is the like-for-like comparison: the app builds its session with a plain
+`Session::builder()` and never sets intra-op threads, so ORT runs its default 8. Given 16
+threads by hand it reaches 160-176 ms, and this crate does not follow it there — at 8
+threads it measures 208-212, at 12 (the default) 174-183, at 16 185-189, so the kernel is
+already at 76% of the FP32 FMA ceiling and SMT only adds cache pressure. Per node, not one
+ORT convolution is faster: 100x100x256 k3 9.32 ms against 6.8, 50x50x2176 k1 4.47 against
+3.5, 25x25x3328 k1 3.55 against 3.0, 100x100x704 k1 2.93 against 1.9. ORT's own profile
+(`Conv` 126 ms over 113 nodes, `MatMul`+`FusedMatMul` 25, `Add`+`Mul`+`Concat`+`Transpose`
+32, `GridSample` 13) is unfused glue on top of an `nchwc` blocked layout, which is the same
+thing this executor does with `PackedConv` and its conv epilogue.
 
-Both sides move by ±10 ms between runs, and they move *together*: the cleanest samples pair
-169 against 183 (8% ahead), the most contended 184 against 219 (16% ahead). A single run
-proves nothing here; the comparison has to be interleaved and repeated. The tail comes from
-whatever else is on the desktop stealing a core mid-op, not from this code — a 12-thread
-run and an 8-thread run degrade by the same factor when the machine is busy.
-
-Where the ~176 ms goes (`PPDL_CPU_PROF=1`): backbone 78, FPN/PAN 54, decoder 19, input
-stem/neck 6, warp and ordering 3.5. 130 ms of it is 224 conv layers; the remaining ~43 ms
-is 108 `linear` calls (17, of which the six 13125x256 value projections are 9), concat
-and copies (5), and the attention softmax plus deform/order heads.
+Where the ~180 ms goes (`PPDL_CPU_PROF=1`): backbone 85-93, FPN/PAN 56, decoder 21, input
+stem 6, warp and ordering 3.5. 141 ms of it is 224 conv layers; the remaining ~39 ms is 108
+`linear` calls (18, of which the six 13125x256 value projections are 9), concat and copies
+(5), attention softmax and the deform/order heads, and the padding sweeps in the stem.
 
 The 3x3 kernels reach 836 GFLOPS on the 100x100x256 shape, i.e. 76% of this part's 1.1 T
 MAC/s FP32 ceiling, so the convolution side is done. Two things get it there on the shapes
@@ -189,4 +193,22 @@ accumulator block out of registers (fpn1 29 -> 40 ms), and a 6-row x 1-column ti
 accumulators wins 10% on an isolated layer but loses end to end: six-row granularity drops a
 100-row layer from 48 tasks to 17, so the tail idles a third of the threads. It would need a
 2D (row x column) split to pay off.
+
+#### `PPDL_CPU_BF16`: 1.55x on the 3x3 layers, not usable
+
+`vdpbf16ps` doubles the MAC rate, so the 3x3 layers got a second kernel: the input is packed
+once per layer into `(2c, 2c+1)` bf16 pairs (`vcvtneps2bf16`, 16 pairs per instruction) and
+the inner loop does 16 accumulators of 32 lanes. Measured 6.94 -> 4.50 ms on
+100x100x256 k3, 7.58 -> 4.01 on 50x50x512, 11.9 -> 5.6 on 25x25x1024: **1.55-2.1x**, and 11%
+end to end (188 -> 169 ms) once the gate stops it from applying to layers where the packing
+pass cannot be amortised (1x1 projections read their input once — bf16 makes them 1.5x
+*slower*; 16- and 32-channel stems likewise; there the pass costs more than the wider MAC
+buys). The gate is `k >= 3 && ic >= 96 && oc >= 64`.
+
+It is off by default because it does not hold the numeric line: against the CUDA reference
+`logits` moves by 5.3e0 (rel 0.5) and `rel` by 59 (cos 0.586). 8 mantissa bits are enough to
+change which 300 anchors the encoder's top-k selects, so the outputs are a different — not
+a slightly different — detection set. `boxes` (0.89) and `rel` (cos 0.59) show it; `roor`
+(2.7e-3) and `warp` (6.7e-3) still agree, which is exactly the trap. A layer-level test
+(`bf16_tracks_f32`) covers the kernel itself at 3.5e-3.`
 

@@ -298,20 +298,30 @@ impl PackedConv {
     ) {
         for y in y0..y1 {
             let mut x = 0usize;
-            while x + 4 <= ow {
-                // the 4-wide kernel reads four input columns per tap, so all four
-                // pixels must sit strictly inside the padded input
-                let left = (x * self.stride) as isize - self.pad as isize;
-                let right = ((x + 3) * self.stride + (self.k - 1) * self.dil) as isize - self.pad as isize;
-                if left >= 0 && right < iw as isize {
-                    self.block4::<J>(input, ih, iw, ow, out, y, x, b);
-                    x += 4;
-                } else {
-                    self.block1::<J>(input, ih, iw, ow, out, y, x, b);
-                    x += 1;
-                }
-            }
+            // Widest tile that still sits strictly inside the padded input, then four, then
+            // one. Six pixels per pass is 6J accumulators, so the four weight vectors are
+            // amortised over six broadcasts instead of four; x is free to lose that
+            // granularity because the row band owns the parallelism, which is what a 6-row
+            // y-tile could not do without starving the pool.
             while x < ow {
+                if x + 6 <= ow {
+                    let left = (x * self.stride) as isize - self.pad as isize;
+                    let right = ((x + 5) * self.stride + (self.k - 1) * self.dil) as isize - self.pad as isize;
+                    if left >= 0 && right < iw as isize {
+                        self.block6::<J>(input, ih, iw, ow, out, y, x, b);
+                        x += 6;
+                        continue;
+                    }
+                }
+                if x + 4 <= ow {
+                    let left = (x * self.stride) as isize - self.pad as isize;
+                    let right = ((x + 3) * self.stride + (self.k - 1) * self.dil) as isize - self.pad as isize;
+                    if left >= 0 && right < iw as isize {
+                        self.block4::<J>(input, ih, iw, ow, out, y, x, b);
+                        x += 4;
+                        continue;
+                    }
+                }
                 self.block1::<J>(input, ih, iw, ow, out, y, x, b);
                 x += 1;
             }
@@ -604,6 +614,61 @@ impl PackedConv {
             }
         }
     }
+    /// Six adjacent pixels, J x 16 output channels, 6J accumulators.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn block6<const J: usize>(
+        &self,
+        input: &[f32],
+        ih: usize,
+        iw: usize,
+        ow: usize,
+        out: &mut [f32],
+        y: usize,
+        x0: usize,
+        ob: usize,
+    ) {
+        let ocb = self.oc.div_ceil(64);
+        let mut acc = [[_mm512_setzero_ps(); J]; 6];
+        let ybase = y * self.stride;
+        let xbase = x0 * self.stride;
+        for ky in 0..self.k {
+            let iy = ybase as isize + (ky * self.dil) as isize - self.pad as isize;
+            if iy < 0 || iy >= ih as isize {
+                continue;
+            }
+            for kx in 0..self.k {
+                let ix = xbase as isize + (kx * self.dil) as isize - self.pad as isize;
+                if ix < 0 || ix >= iw as isize {
+                    continue;
+                }
+                let src = input.as_ptr().add((iy as usize * iw + ix as usize) * self.ic);
+                let wb = self.w.as_ptr().add(((ky * self.k + kx) * ocb + ob) * self.ic * 64);
+                for c in 0..self.ic {
+                    let s = src.add(c);
+                    let wp = wb.add(c * 64);
+                    let mut wv = [_mm512_setzero_ps(); J];
+                    for j in 0..J {
+                        wv[j] = _mm512_loadu_ps(wp.add(j * 16));
+                    }
+                    for i in 0..6 {
+                        let xv = _mm512_set1_ps(*s.add(i * self.stride * self.ic));
+                        for j in 0..J {
+                            acc[i][j] = _mm512_fmadd_ps(xv, wv[j], acc[i][j]);
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..6 {
+            for j in 0..J {
+                let bias = _mm512_loadu_ps(self.b.as_ptr().add(ob * 64 + j * 16));
+                let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
+                let off = (y * ow + x0 + i) * self.oc + ob * 64 + j * 16;
+                store16(out.as_mut_ptr().add(off), a, self.oc.saturating_sub(ob * 64 + j * 16));
+            }
+        }
+    }
     /// A 1x1 convolution whose input is the channel concatenation of `parts`, consumed
     /// without ever being materialised. Every caller that concatenates seven feature maps
     /// only to run one 1x1 over them (`hg_block.agg0`, `csp.c1`/`c2`) pays a write and a
@@ -643,59 +708,63 @@ impl PackedConv {
         let wb = self.w.as_ptr().add(b * self.ic * 64);
         for y in y0..y1 {
             let mut x = 0usize;
-            while x + 4 <= iw {
-                let mut acc = [[_mm512_setzero_ps(); 4]; 4];
-                let mut icb = 0usize;
-                for &(pp, pc) in parts {
-                    let src = pp as *const f32;
-                    for c in 0..pc {
-                        let s = src.add((y * iw + x) * pc + c);
-                        let wp = wb.add((icb + c) * 64);
-                        let w0 = _mm512_loadu_ps(wp);
-                        let w1 = _mm512_loadu_ps(wp.add(16));
-                        let w2 = _mm512_loadu_ps(wp.add(32));
-                        let w3 = _mm512_loadu_ps(wp.add(48));
-                        for i in 0..4 {
-                            let xv = _mm512_set1_ps(*s.add(i * pc));
-                            acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
-                            acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
-                            acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
-                            acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
-                        }
-                    }
-                    icb += pc;
-                }
-                for i in 0..4 {
-                    for j in 0..4 {
-                        let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
-                        let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
-                        let off = (y * iw + x + i) * self.oc + b * 64 + j * 16;
-                        store16(out.as_mut_ptr().add(off), a, self.oc.saturating_sub(b * 64 + j * 16));
-                    }
-                }
-                x += 4;
-            }
             while x < iw {
-                let mut acc = [_mm512_setzero_ps(); 4];
-                let mut icb = 0usize;
-                for &(pp, pc) in parts {
-                    let src = pp as *const f32;
-                    for c in 0..pc {
-                        let xv = _mm512_set1_ps(*src.add((y * iw + x) * pc + c));
-                        let wp = wb.add((icb + c) * 64);
-                        for j in 0..4 {
-                            acc[j] = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(j * 16)), acc[j]);
-                        }
-                    }
-                    icb += pc;
+                if x + 6 <= iw {
+                    self.parts_tile::<6>(parts, wb, iw, y, x, b, out);
+                    x += 6;
+                    continue;
                 }
-                let base = (y * iw + x) * self.oc + b * 64;
-                for j in 0..4 {
-                    let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
-                    let a = apply_act(_mm512_add_ps(acc[j], bias), self.act);
-                    store16(out.as_mut_ptr().add(base + j * 16), a, self.oc.saturating_sub(b * 64 + j * 16));
+                if x + 4 <= iw {
+                    self.parts_tile::<4>(parts, wb, iw, y, x, b, out);
+                    x += 4;
+                    continue;
                 }
+                self.parts_tile::<1>(parts, wb, iw, y, x, b, out);
                 x += 1;
+            }
+        }
+    }
+
+    /// `R` adjacent pixels of a concatenated-channel 1x1, 4R accumulators.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn parts_tile<const R: usize>(
+        &self,
+        parts: &[(usize, usize)],
+        wb: *const f32,
+        iw: usize,
+        y: usize,
+        x: usize,
+        b: usize,
+        out: &mut [f32],
+    ) {
+        let mut acc = [[_mm512_setzero_ps(); 4]; R];
+        let mut icb = 0usize;
+        for &(pp, pc) in parts {
+            let src = pp as *const f32;
+            for c in 0..pc {
+                let s = src.add((y * iw + x) * pc + c);
+                let wp = wb.add((icb + c) * 64);
+                let w0 = _mm512_loadu_ps(wp);
+                let w1 = _mm512_loadu_ps(wp.add(16));
+                let w2 = _mm512_loadu_ps(wp.add(32));
+                let w3 = _mm512_loadu_ps(wp.add(48));
+                for i in 0..R {
+                    let xv = _mm512_set1_ps(*s.add(i * pc));
+                    acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
+                    acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
+                    acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
+                    acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
+                }
+            }
+            icb += pc;
+        }
+        for i in 0..R {
+            for j in 0..4 {
+                let bias = _mm512_loadu_ps(self.b.as_ptr().add(b * 64 + j * 16));
+                let a = apply_act(_mm512_add_ps(acc[i][j], bias), self.act);
+                let off = (y * iw + x + i) * self.oc + b * 64 + j * 16;
+                store16(out.as_mut_ptr().add(off), a, self.oc.saturating_sub(b * 64 + j * 16));
             }
         }
     }

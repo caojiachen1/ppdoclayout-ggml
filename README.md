@@ -6,8 +6,8 @@ same weights:
 - **C++ / ggml** (`src`, `include`, `ggml`) — the reference engine, with a C API and a CLI.
   CPU and CUDA backends.
 - **Rust** (`rust/ppdoclayout-cuda`) — a self-contained engine that needs neither ggml nor
-  ONNX Runtime. CUDA kernels compiled through NVRTC, or an AVX-512 CPU executor. This is
-  the engine the app links.
+  ONNX Runtime. CUDA kernels compiled through NVRTC, or an AVX-512 CPU executor. It drops
+  into a cargo project as an ordinary git dependency.
 
 Both read the checkpoint directly: `.gguf`, `.safetensors` and `.onnx` are supported, and
 the revision (V3 or V4) is detected from the weight names.

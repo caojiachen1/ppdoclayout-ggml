@@ -1510,11 +1510,11 @@ mod tests {
     use super::*;
 
     fn model() -> Option<CpuNet> {
-        let p = Path::new(r"models\PP-DocLayoutV4-f32.gguf");
+        let p = crate::test_weights("PP-DocLayoutV4-f32.gguf");
         if !p.exists() {
             return None;
         }
-        Some(CpuNet::load(p).expect("load"))
+        Some(CpuNet::load(&p).expect("load"))
     }
 
     /// The numeric oracle: the outputs of the shipped graph on a pinned input, reduced to
@@ -1632,7 +1632,7 @@ mod tests {
         if std::env::var_os("PPDL_CPU_NAMES").is_none() {
             return;
         }
-        let g = Weights::open(Path::new(r"models\PP-DocLayoutV4-f32.gguf")).unwrap();
+        let g = Weights::open(&crate::test_weights("PP-DocLayoutV4-f32.gguf")).unwrap();
         for t in &g.tensors {
             if t.name.contains("st2.b0.l0") || t.name.starts_with("dfm") {
                 println!("{} {:?}", t.name, t.dims);

@@ -642,11 +642,13 @@ fn build_table(g: &Graph, rows: &str) -> Result<Weights> {
 mod tests {
     use super::*;
 
-    const ONNX: &str = r"models\PP-DocLayoutV4.onnx";
+    fn onnx() -> std::path::PathBuf {
+        crate::test_weights("PP-DocLayoutV4.onnx")
+    }
 
     #[test]
     fn reads_the_official_deploy_graph() {
-        let Ok(bytes) = std::fs::read(ONNX) else {
+        let Ok(bytes) = std::fs::read(onnx()) else {
             eprintln!("skip: no reference model");
             return;
         };
@@ -680,7 +682,7 @@ mod tests {
 
     #[test]
     fn follows_identity_chains() {
-        let Ok(bytes) = std::fs::read(ONNX) else { return };
+        let Ok(bytes) = std::fs::read(onnx()) else { return };
         let g = Graph::parse(&bytes).unwrap();
         let conv = g.nodes.iter().find(|n| n.op == "Conv").unwrap();
         // the first conv's input is the image; resolving must not panic
@@ -690,8 +692,8 @@ mod tests {
     #[test]
     fn onnx_reproduces_the_gguf_table_bit_for_bit() {
         compare_with_gguf(
-            ONNX,
-            r"models\PP-DocLayoutV4-f32.gguf",
+            &onnx(),
+            &crate::test_weights("PP-DocLayoutV4-f32.gguf"),
             |n| n.starts_with("dcls") && !n.starts_with("dcls5"),
         );
     }
@@ -701,15 +703,15 @@ mod tests {
     #[test]
     fn v3_onnx_reproduces_the_gguf_table_bit_for_bit() {
         compare_with_gguf(
-            r"models\PP-DocLayoutV3.onnx",
-            r"models\PP-DocLayoutV3-f32.gguf",
+            &crate::test_weights("PP-DocLayoutV3.onnx"),
+            &crate::test_weights("PP-DocLayoutV3-f32.gguf"),
             |n| n.starts_with("order") && n != "order5.weight" && n != "order5.bias",
         );
     }
 
-    fn compare_with_gguf(onnx: &str, gguf: &str, skip: impl Fn(&str) -> bool) {
+    fn compare_with_gguf(onnx: &std::path::Path, gguf: &std::path::Path, skip: impl Fn(&str) -> bool) {
         let Ok(bytes) = std::fs::read(onnx) else { return };
-        let Ok(reference) = Weights::open(std::path::Path::new(gguf)) else { return };
+        let Ok(reference) = Weights::open(gguf) else { return };
         let ours = weights(&bytes).unwrap();
         assert_eq!(ours.version, reference.version, "revision");
 

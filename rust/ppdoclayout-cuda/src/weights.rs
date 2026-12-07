@@ -881,28 +881,30 @@ fn skip_value(h: &str, i: usize) -> Result<((), usize)> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
-    const GGUF: &str = r"models\PP-DocLayoutV4-f32.gguf";
-    const SAFETENSORS: &str =
-        r"D:\Codebase\ppdoclayout-ggml\models\v4_safetensors\model.safetensors";
+    fn gguf() -> std::path::PathBuf {
+        crate::test_weights("PP-DocLayoutV4-f32.gguf")
+    }
+
+    fn safetensors() -> std::path::PathBuf {
+        crate::test_weights("v4_safetensors/model.safetensors")
+    }
 
     /// The whole point of the multi-format loader: whatever the file looked like,
     /// the kernels see the same numbers.
     #[test]
     fn safetensors_matches_the_gguf() {
-        let (Ok(_), Ok(_)) = (std::fs::metadata(GGUF), std::fs::metadata(SAFETENSORS)) else {
+        let (Ok(_), Ok(_)) = (std::fs::metadata(gguf()), std::fs::metadata(safetensors())) else {
             eprintln!("skip: reference weights not present");
             return;
         };
-        let g = Weights::open(Path::new(GGUF)).unwrap();
+        let g = Weights::open(&gguf()).unwrap();
         let t0 = std::time::Instant::now();
-        let s = Weights::open(Path::new(SAFETENSORS)).unwrap();
+        let s = Weights::open(&safetensors()).unwrap();
         let st_load = t0.elapsed();
         let t1 = std::time::Instant::now();
-        let _ = Weights::open(Path::new(GGUF)).unwrap();
+        let _ = Weights::open(&gguf()).unwrap();
         eprintln!(
             "load: gguf {:.1} ms, safetensors {:.1} ms",
             t1.elapsed().as_secs_f64() * 1e3,
@@ -938,10 +940,10 @@ mod tests {
 
         // End to end: the engine must build byte-identical packed banks either way.
         let t = std::time::Instant::now();
-        let a = crate::cpu::net::CpuNet::load(Path::new(GGUF)).unwrap();
+        let a = crate::cpu::net::CpuNet::load(&gguf()).unwrap();
         let gguf_load = t.elapsed().as_secs_f64() * 1e3;
         let t = std::time::Instant::now();
-        let b = crate::cpu::net::CpuNet::load(Path::new(SAFETENSORS)).unwrap();
+        let b = crate::cpu::net::CpuNet::load(&safetensors()).unwrap();
         let st_load = t.elapsed().as_secs_f64() * 1e3;
         eprintln!("engine load: gguf {gguf_load:.1} ms, safetensors {st_load:.1} ms");
         drop(a);

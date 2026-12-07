@@ -161,23 +161,22 @@ costs 0.3 s, which is cheap enough to keep in the default suite.
 
 | Path | min (ms) | p50 (ms) |
 |---|---|---|
-| ONNX Runtime CPU EP, `session` only, 8 threads (its default) | 167–214 | 186–217 |
-| this crate, CPU executor, `forward` | 174–183 | 177–189 |
+| ONNX Runtime CPU EP, `session` only, 8 threads (its default) | 200–203 | 205–209 |
+| this crate, CPU executor, `forward` | 171–179 | 175–188 |
 
-Six paired rounds, each starting the two processes back to back so they see the same
-machine state: ORT's `session` p50 reads 185.8 / 213.4 / 206.5 / 204.8 / 207.9 / 216.9
-against this crate's per-window minimum of 183 / 180 / 180 / 174 / 181 / 180. Median of the
-p50s **206 ms for ORT against ~184 ms here, 11% ahead**, and the spread is 4-9 ms here
-versus 30-50 ms there, because a 224-layer graph with 500 pool barriers tracks a busy
-desktop more evenly than 1478 separate ORT nodes.
+Four paired rounds in one quiet window, both processes started back to back: ORT's `session`
+p50 reads 208.7 / 205.7 / 205.6 / 205.1 against this crate's per-window minimum of 173 / 179
+/ 176 / 171. **~206 ms against ~177 ms, 14% ahead**, and the spread is 5-13 ms here versus
+ORT's, because a 224-layer graph with 500 pool barriers tracks a busy desktop more evenly
+than 1478 separate ORT nodes. The same window put the pre-optimisation build at 188-193.
 
 That is the like-for-like comparison: the app builds its session with a plain
 `Session::builder()` and never sets intra-op threads, so ORT runs its default 8. Handing it
 16 by hand buys nothing — measured in one window this round, 16 threads reads 197-212 ms
 against 189-213 for 8, inside the run-to-run spread, because its convs already occupy every
-core. This crate does not follow it to 16 either: at 8 threads it measures 208-212, at 12
-(the default) 174-183, at 16 185-189, so the kernel is already at 76% of the FP32 FMA
-ceiling and SMT only adds cache pressure. Per node, not one ORT convolution is faster:
+core. This crate does not follow it to 16 either: at 8 threads it measures 182, at 12 (the
+default) 175, at 16 179, so the kernel is already at 84% of the FP32 FMA ceiling and SMT
+only adds cache pressure. Per node, not one ORT convolution is faster:
 100x100x256 k3 9.32 ms against 6.8, 50x50x2176 k1 4.47 against 3.5, 25x25x3328 k1 3.55
 against 3.0, 100x100x704 k1 2.93 against 1.9. ORT's own profile (`Conv` 129 ms over 113
 nodes, `MatMul`+`FusedMatMul` 26, `Add`+`Mul`+`Concat`+`Transpose` 32, `GridSample` 14,
@@ -195,27 +194,30 @@ alternating the two binaries in one window: 198 / 193 / 200 / 212 / 190 ms befor
 194 / 184 / 194 / 185 / 183 after, **~6% off**, and the fused `forward_parts` 1x1s get the
 same treatment.
 
-Where the ~180 ms goes (`PPDL_CPU_PROF=1`): backbone 85-93, FPN/PAN 56, decoder 21, input
-stem 6, warp and ordering 3.5. 141 ms of it is 224 conv layers; the remaining ~39 ms is 108
-`linear` calls (18, of which the six 13125x256 value projections are 9), concat and copies
+Where the ~175 ms goes (`PPDL_CPU_PROF=1`): backbone 82, FPN/PAN 49, decoder 21, input
+stem 6, warp and ordering 3.7. 127 ms of it is 224 conv layers; the remaining ~35 ms is 108
+`linear` calls (17, of which the six 13125x256 value projections are 8), concat and copies
 (5), attention softmax and the deform/order heads, and the padding sweeps in the stem.
 
-The 3x3 kernels reach 836 GFLOPS on the 100x100x256 shape, i.e. 76% of this part's 1.1 T
-MAC/s FP32 ceiling, so the convolution side is done. Three things get it there on the shapes
-this net actually uses: an output-channel block that is not full (`st0`'s 48 channels,
-`stem2`'s 32) only carries three or two accumulators instead of four, so the padded lanes
-stop consuming FMAs; a 1x1 onto a single-column tensor tiles over rows rather than columns,
-sharing one weight load between rows; and those row tiles are six deep, not four, which puts
-24 accumulators next to the four weight vectors and hides more FMA latency — `linear` drops
-from 17.3-18.2 to 15.5 ms over 108 calls, and the flat projections (`ca.vp`) follow, for
-about 2.7% end to end (median of six paired rounds: 0.973). Three attempts to go further are
+The 3x3 kernels reach 1843 GFLOPS on the 100x100x256 shape, i.e. 84% of this part's 1.1 T
+MAC/s FP32 ceiling, so the convolution side is close to done. Four things get it there on
+the shapes this net actually uses: an output-channel block that is not full (`st0`'s 48
+channels, `stem2`'s 32) only carries three or two accumulators instead of four, so the
+padded lanes stop consuming FMAs; a 1x1 onto a single-column tensor tiles over rows rather
+than columns, sharing one weight load between rows; those row tiles are six deep, not four,
+which puts 24 accumulators next to the four weight vectors and hides more FMA latency —
+`linear` drops from 17.3-18.2 to 15.5 ms over 108 calls, and the flat projections (`ca.vp`)
+follow, for about 2.7% end to end (median of six paired rounds: 0.973); and the 3x3 kernel
+does the same along x, six pixels per pass, which is free of the granularity problem below
+because the row band owns the parallelism — an isolated 100x100x256 layer goes 7.2 -> 6.4 ms
+(1635 -> 1843 GFLOPS) and the whole graph 0.943 in the median of six paired rounds. Three
+attempts to go further are
 recorded here so they are not repeated: Winograd F(2x2,3x3) is slower end to end (the
 input/output transforms cost more than the 2.25x MAC saving buys at 256 channels), fusing
 the RepVGG 1x1 branch into the 3x3 kernel doubles the kernel footprint and spills the
-accumulator block out of registers (fpn1 29 -> 40 ms), and a 6-row x 1-column tile with 24
+accumulator block out of registers (fpn1 29 -> 40 ms), and a 6-row x 1-column y-tile with 24
 accumulators wins 10% on an isolated layer but loses end to end: six-row granularity drops a
-100-row layer from 48 tasks to 17, so the tail idles a third of the threads. It would need a
-2D (row x column) split to pay off.
+100-row layer from 48 tasks to 17, so the tail idles a third of the threads.
 
 #### `PPDL_CPU_BF16`: 1.55x on the 3x3 layers, not usable
 
